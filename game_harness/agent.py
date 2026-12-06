@@ -1,0 +1,203 @@
+import base64
+import json
+from time import perf_counter
+
+import requests
+
+from .action import Action, MAX_HOLD_FRAMES
+from .evaluation import Evaluation
+from .memory import LIMITS, memory_value
+from .observation import Observation
+from .reflection import ReflectionSchedule
+
+
+def object_schema(properties):
+    return {"type": "object", "properties": properties, "required": list(properties),
+            "additionalProperties": False}
+
+
+def nullable_memory(layer):
+    return {"anyOf": [{"type": "string", "maxLength": LIMITS[layer]}, {"type": "null"}]}
+
+
+def require_keys(data, keys):
+    if not isinstance(data, dict) or data.keys() != set(keys):
+        raise ValueError(f"expected exactly these fields: {', '.join(keys)}")
+
+
+class Agent:
+    def __init__(self, environment, model, memory, recorder, prompt, args):
+        self.env = environment
+        self.model = model
+        self.memory = memory
+        self.recorder = recorder
+        self.prompt = prompt
+        self.args = args
+        self.evaluation = Evaluation()
+        self.schedule = ReflectionSchedule(args.reflect_every)
+        self.decisions = 0
+        self.schemas = {
+            "decision": object_schema({
+                "buttons": {"type": "array", "items": {"type": "string", "enum": list(environment.buttons)},
+                            "maxItems": len(environment.buttons)},
+                "frames": {"type": "integer", "minimum": 1, "maximum": MAX_HOLD_FRAMES},
+                "working_memory": nullable_memory("working"),
+            }),
+            "reflection": object_schema({
+                "reflection": {"type": "string", "minLength": 1, "maxLength": 800},
+                "memory": object_schema({layer: nullable_memory(layer) for layer in LIMITS}),
+            }),
+        }
+
+    def consult(self, event, observation, outcome):
+        reflection = event != "decision"
+        schema_name = "reflection" if reflection else "decision"
+        memory = self.memory.snapshot()
+        # Keep the parts that rarely change ahead of the rolling history for prefix caching.
+        data = {
+            "available_buttons": list(self.env.buttons), "max_hold_frames": MAX_HOLD_FRAMES,
+            "event": event, "attempt": self.evaluation.current["attempt"],
+            "memory": {layer: memory[layer] for layer in ("episodic", "semantic", "working")},
+            "frame": self.evaluation.current["frames"], "outcome": outcome,
+            "recent_actions": observation.recent_actions(),
+        }
+        if reflection:
+            offsets = (24, 12, 0)
+        elif self.args.observation_frames == 2:
+            offsets = (8, 0)
+        else:
+            offsets = (8, 4, 0)
+        images = []
+        frame_records = []
+        for index, png in observation.sample(offsets):
+            frame_records.append({"frame": index, "png": self.recorder.image(png)})
+            url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+            images.append({"type": "image_url", "image_url": {"url": url}})
+        data["image_frames"] = [record["frame"] for record in frame_records]
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {"name": schema_name, "schema": self.schemas[schema_name], "strict": True},
+        }
+        for _ in range(self.args.format_retries + 1):
+            call_id = self.evaluation.calls + 1
+            user_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            body = {
+                "model": self.model.name,
+                "messages": [
+                    {"role": "system", "content": self.prompt},
+                    {"role": "user", "content": [{"type": "text", "text": user_text}, *images]},
+                ],
+                "temperature": self.args.temperature, "max_tokens": 1600 if reflection else 768,
+                "response_format": response_format,
+            }
+            self.recorder.event(
+                "model_request", call_id=call_id, prompt_sha256=self.recorder.prompt_hash,
+                endpoint=self.model.url, model=self.model.name, user_data=data, user_text=user_text,
+                images=frame_records, response_format=response_format,
+                temperature=body["temperature"], max_tokens=body["max_tokens"],
+            )
+            start = perf_counter()
+            try:
+                reply = self.model.request(body, self.env.present if self.env.visible else None)
+            except (requests.RequestException, KeyboardInterrupt) as exc:
+                latency = (perf_counter() - start) * 1000
+                self.evaluation.model_call(latency)
+                self.recorder.event("model_response", call_id=call_id, latency_ms=latency,
+                                    status="interrupted" if isinstance(exc, KeyboardInterrupt) else "transport_error",
+                                    error=str(exc))
+                raise
+            latency = (perf_counter() - start) * 1000
+            self.evaluation.model_call(latency)
+            if reply.error:
+                self.recorder.event("model_response", call_id=call_id, status="api_error", latency_ms=latency,
+                                    error=reply.error, raw_http=reply.raw_http)
+                raise RuntimeError(reply.error)
+
+            try:
+                if reply.content is None:
+                    raise ValueError("expected a text response containing a JSON object")
+                result = json.loads(reply.content)
+                require_keys(result, self.schemas[schema_name]["required"])
+                if reflection:
+                    text = result["reflection"]
+                    if not isinstance(text, str) or not text.strip() or len(text) > 800:
+                        raise ValueError("reflection must be nonblank and at most 800 characters")
+                    patch = result["memory"]
+                    require_keys(patch, LIMITS)
+                    for layer, value in patch.items():
+                        memory_value(value, layer)
+                    action = None
+                else:
+                    action = Action.parse(result, self.env.buttons)
+                    patch = {"working": memory_value(result["working_memory"], "working")}
+            except ValueError as exc:
+                self.recorder.event("model_response", call_id=call_id, status="invalid", latency_ms=latency,
+                                    raw_response=reply.content, raw_http=reply.raw_http, error=str(exc))
+                data["format_error"] = str(exc)
+                continue
+
+            self.recorder.event("model_response", call_id=call_id, status="accepted", latency_ms=latency,
+                                raw_response=reply.content, raw_http=reply.raw_http, parsed=result)
+            changes = self.memory.update(patch)
+            self.recorder.event("memory_update", call_id=call_id, proposed=patch, changes=changes,
+                                memory=self.memory.snapshot())
+            if reflection:
+                self.recorder.event("reflection", call_id=call_id, phase=event, outcome=outcome,
+                                    text=result["reflection"])
+            return call_id, action
+        raise RuntimeError(f"Model returned invalid {schema_name} output after all format retries.")
+
+    def run(self):
+        while self.args.max_attempts is None or len(self.evaluation.attempts) < self.args.max_attempts:
+            frame = self.env.reset()
+            self.evaluation.start(self.env.position)
+            attempt = self.evaluation.current
+            observation = Observation()
+            observation.add_frame(0, frame)
+            self.recorder.event("attempt_start", attempt=attempt["attempt"], memory=self.memory.snapshot())
+            self.env.present()
+            print(f"Attempt {attempt['attempt']}", flush=True)
+            while True:
+                call_id, action = self.consult("decision", observation, "in_progress")
+                self.decisions += 1
+                attempt["decisions"] += 1
+                self.recorder.event("action_start", attempt=attempt["attempt"], call_id=call_id,
+                                    start_frame=attempt["frames"], selected=action.as_dict())
+                outcome = "in_progress"
+                executed = 0
+                self.env.resume_timing()
+                try:
+                    for _ in range(action.frames):
+                        frame, outcome = self.env.step(action.buttons)
+                        executed += 1
+                        self.evaluation.step(self.env.position)
+                        observation.add_frame(attempt["frames"], frame)
+                        self.env.present()
+                        if outcome != "in_progress":
+                            break
+                finally:
+                    actual = {"buttons": list(action.buttons), "frames": executed}
+                    entry = {"call_id": call_id, "start_frame": attempt["frames"] - executed,
+                             "selected": action.as_dict(), "executed": actual, "outcome": outcome}
+                    observation.actions.append(entry)
+                    index, png = observation.sample((0,))[0]
+                    self.recorder.event("action_result", attempt=attempt["attempt"], **entry,
+                                        end_frame=index, image=self.recorder.image(png))
+
+                if outcome == "in_progress" and self.args.max_decisions == self.decisions:
+                    outcome = "budget_exhausted"
+                attempt["outcome"] = outcome
+                if outcome != "in_progress":
+                    self.recorder.event("attempt_end", **attempt)
+                print(f"  #{self.decisions:04d} call={call_id} {'+'.join(action.buttons) or 'release'} "
+                      f"{executed}/{action.frames} frames | total={attempt['frames']} | {outcome}", flush=True)
+                event = self.schedule.after_action(attempt["decisions"], outcome)
+                if event:
+                    reflection_id, _ = self.consult(event, observation, outcome)
+                    print(f"  {event} recorded (call {reflection_id})", flush=True)
+                if outcome != "in_progress":
+                    break
+
+            if outcome in ("cleared", "budget_exhausted"):
+                return outcome
+        return "attempt_budget_exhausted"

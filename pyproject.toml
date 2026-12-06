@@ -1,0 +1,11 @@
+[project]
+name = "mario-agent"
+version = "0.1.0"
+requires-python = ">=3.13,<3.15"
+dependencies = [
+    "gymnasium>=1.0,<2",
+    "gym-super-mario-bros==9.1.0",
+    "nes-py==9.0.1",
+    "pillow>=11",
+    "requests>=2.32,<3",
+]

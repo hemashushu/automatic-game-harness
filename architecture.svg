@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="1080" viewBox="0 0 1360 1080"
+     role="img" aria-labelledby="diagram-title diagram-description">
+  <title id="diagram-title">Game harness architecture</title>
+  <desc id="diagram-description">
+    The Python agent sends game frames, recent actions, a fixed system prompt, and model-authored memory
+    to a vision-language model. Accepted actions go back to the live simulator. A reflection schedule
+    requests model-written lessons using the same service. Run records and evaluation flow to disk.
+  </desc>
+  <defs>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #172840; }
+      .title { font-size: 43px; font-weight: 700; }
+      .subtitle { font-size: 20px; fill: #3e526a; }
+      .section { font-size: 16px; font-weight: 700; letter-spacing: 1.4px; fill: #314d70; }
+      .heading { font-size: 23px; font-weight: 700; }
+      .body { font-size: 17px; fill: #3e526a; }
+      .file { font: 15px "DejaVu Sans Mono", monospace; fill: #4a607b; }
+      .edge-label { font-size: 15px; font-weight: 600; }
+      .input-label { fill: #386498; }
+      .control-label { fill: #237355; }
+      .memory-label { fill: #825111; }
+      .audit-label { fill: #53677f; }
+      .input { stroke: #386498; }
+      .control { stroke: #237355; }
+      .memory { stroke: #926019; }
+      .audit { stroke: #61738a; }
+      .wire { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="blue-arrow" viewBox="0 0 10 10" refX="8" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#386498"/>
+    </marker>
+    <marker id="green-arrow" viewBox="0 0 10 10" refX="8" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#237355"/>
+    </marker>
+    <marker id="amber-arrow" viewBox="0 0 10 10" refX="8" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#926019"/>
+    </marker>
+    <marker id="gray-arrow" viewBox="0 0 10 10" refX="8" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#61738a"/>
+    </marker>
+  </defs>
+
+  <rect width="1360" height="1080" fill="#f8fafc"/>
+  <text class="title" x="42" y="76">Game harness architecture</text>
+  <text class="subtitle" x="44" y="111">How a model decision reaches the simulator and becomes part of the experiment record.</text>
+
+  <rect x="40" y="154" width="963" height="748" rx="18" fill="#edf3f9" stroke="#bacbdd" stroke-width="2"/>
+  <text class="section" x="75" y="194">PYTHON HARNESS</text>
+  <text class="file" x="269" y="194">mario_agent.py · CLI and run setup</text>
+  <text class="section" x="1084" y="307">INFERENCE BACKEND</text>
+
+  <g class="wire input">
+    <path d="M223 333 V385" marker-end="url(#blue-arrow)"/>
+    <path d="M374 430 H510" marker-end="url(#blue-arrow)"/>
+    <path d="M705 287 V316" marker-end="url(#blue-arrow)"/>
+    <path d="M374 606 H454 V464 H510"
+          marker-start="url(#blue-arrow)" marker-end="url(#blue-arrow)"/>
+    <path d="M900 376 H1084" marker-end="url(#blue-arrow)"/>
+    <path d="M1084 437 H900" marker-end="url(#blue-arrow)"/>
+  </g>
+  <g class="wire control">
+    <path d="M705 489 V555" marker-end="url(#green-arrow)"/>
+    <path d="M510 635 H420 V709 H58 V279 H76" marker-end="url(#green-arrow)"/>
+  </g>
+  <path class="wire memory" d="M900 466 H948 V815 H900"
+        marker-start="url(#amber-arrow)" marker-end="url(#amber-arrow)"/>
+  <path class="wire audit" d="M655 902 V942" stroke-dasharray="5 6" marker-end="url(#gray-arrow)"/>
+
+  <text class="edge-label input-label" x="237" y="365">Frames and outcomes</text>
+  <text class="edge-label input-label" x="992" y="363" text-anchor="middle">Request</text>
+  <text class="edge-label input-label" x="992" y="424" text-anchor="middle">Model output</text>
+  <text class="edge-label control-label" x="720" y="527">Accepted decision</text>
+  <text class="edge-label control-label" x="86" y="698">Apply accepted inputs frame by frame</text>
+  <text class="edge-label memory-label" x="532" y="747">Read notes and apply model-written updates</text>
+  <text class="edge-label audit-label" x="674" y="925">Run records</text>
+
+  <g>
+    <rect x="76" y="225" width="298" height="108" rx="12" fill="#ffffff" stroke="#aabed3" stroke-width="1.7"/>
+    <text class="heading" x="95" y="261">Game environment</text>
+    <text class="file" x="95" y="285">environment.py</text>
+    <text class="body" x="95" y="312">NES emulator and live display</text>
+  </g>
+  <g>
+    <rect x="76" y="385" width="298" height="105" rx="12" fill="#ffffff" stroke="#aabed3" stroke-width="1.7"/>
+    <text class="heading" x="95" y="420">Observation</text>
+    <text class="file" x="95" y="445">observation.py</text>
+    <text class="body" x="95" y="472">Frames and action history</text>
+  </g>
+  <g>
+    <rect x="76" y="545" width="298" height="127" rx="12" fill="#ffffff" stroke="#aabed3" stroke-width="1.7"/>
+    <text class="heading" x="95" y="581">Reflection schedule</text>
+    <text class="file" x="95" y="606">reflection.py</text>
+    <text class="body" x="95" y="633">Periodic and end-of-attempt</text>
+    <text class="body" x="95" y="655">events use the same model</text>
+  </g>
+  <g>
+    <rect x="510" y="222" width="390" height="65" rx="12" fill="#ffffff" stroke="#aabed3" stroke-width="1.7"/>
+    <text class="heading" x="532" y="250">Fixed system prompt</text>
+    <text class="file" x="532" y="273">system_prompt.txt</text>
+  </g>
+  <g>
+    <rect x="510" y="316" width="390" height="173" rx="13" fill="#dce9f8" stroke="#688bb5" stroke-width="1.9"/>
+    <text class="heading" x="532" y="356">Agent loop</text>
+    <text class="file" x="532" y="380">agent.py · model.py</text>
+    <text class="body" x="532" y="412">Assemble context for the model</text>
+    <text class="body" x="532" y="436">Send decision and reflection requests</text>
+    <text class="body" x="532" y="460">Validate replies and retry format errors</text>
+  </g>
+  <g>
+    <rect x="510" y="555" width="390" height="112" rx="12" fill="#e2f2e9" stroke="#82b69c" stroke-width="1.7"/>
+    <text class="heading" x="532" y="591">Controller action</text>
+    <text class="file" x="532" y="615">action.py</text>
+    <text class="body" x="532" y="642">Model-selected buttons and hold duration</text>
+  </g>
+  <g>
+    <rect x="510" y="761" width="390" height="115" rx="12" fill="#fff3da" stroke="#c6a365" stroke-width="1.7"/>
+    <text class="heading" x="532" y="793">Memory</text>
+    <text class="file" x="532" y="816">memory.py</text>
+    <text class="body" x="532" y="841">Working notes live for the run</text>
+    <text class="body" x="532" y="862">Episodic and semantic notes on disk</text>
+  </g>
+  <g>
+    <rect x="1084" y="331" width="236" height="155" rx="13" fill="#eee8f9" stroke="#a290c8" stroke-width="1.8"/>
+    <text class="heading" x="1104" y="370">Model server</text>
+    <text class="body" x="1104" y="400">Vision-language model</text>
+    <text class="body" x="1104" y="425">Chat Completions API</text>
+    <text x="1104" y="456" font-size="16" font-weight="700" fill="#554179">Chooses every action</text>
+  </g>
+  <g>
+    <rect x="40" y="942" width="1280" height="104" rx="13" fill="#ffffff" stroke="#bacbdd" stroke-width="1.7"/>
+    <path d="M655 962 V1026" stroke="#d7e1ed" stroke-width="1.5"/>
+    <text class="heading" x="65" y="974">Audit trail</text>
+    <text class="file" x="210" y="974">recorder.py</text>
+    <text class="body" x="65" y="1003">Requests, responses, actions, and memory updates</text>
+    <text class="body" x="65" y="1026">Trace a controller action with its call ID</text>
+    <text class="heading" x="681" y="974">Evaluation</text>
+    <text class="file" x="835" y="974">evaluation.py</text>
+    <text class="body" x="681" y="1003">Frames, outcomes, progress, and inference latency</text>
+    <text class="body" x="681" y="1026">Progress feeds the run summary</text>
+  </g>
+</svg>
