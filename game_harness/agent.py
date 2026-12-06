@@ -5,7 +5,7 @@ import requests
 
 from .action import Action, MAX_HOLD_FRAMES
 from .evaluation import Evaluation
-from .memory import LIMITS, memory_value
+from .memory import ALL_LAYERS, MAX_OPS, NOTE_LIMIT, WORKING_LIMIT
 from .observation import Observation
 from .reflection import ReflectionSchedule
 
@@ -15,8 +15,27 @@ def object_schema(properties):
             "additionalProperties": False}
 
 
-def nullable_memory(layer):
-    return {"anyOf": [{"type": "string", "maxLength": LIMITS[layer]}, {"type": "null"}]}
+def note_ops_schema():
+    return object_schema({
+        "add": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": NOTE_LIMIT},
+            "maxItems": MAX_OPS,
+        },
+        "update": {
+            "type": "array",
+            "items": object_schema({
+                "id": {"type": "string", "minLength": 1},
+                "text": {"type": "string", "minLength": 1, "maxLength": NOTE_LIMIT},
+            }),
+            "maxItems": MAX_OPS,
+        },
+        "remove": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "maxItems": MAX_OPS,
+        },
+    })
 
 
 def require_keys(data, keys):
@@ -43,7 +62,11 @@ class Agent:
             }),
             "reflection": object_schema({
                 "reflection": {"type": "string", "minLength": 1, "maxLength": 800},
-                "memory": object_schema({layer: nullable_memory(layer) for layer in LIMITS}),
+                "memory": object_schema({
+                    "working": {"anyOf": [{"type": "string", "maxLength": WORKING_LIMIT}, {"type": "null"}]},
+                    "episodic": note_ops_schema(),
+                    "semantic": note_ops_schema(),
+                }),
             }),
         }
 
@@ -75,6 +98,9 @@ class Agent:
         for index, png, data_url in observation.sample_encoded(offsets):
             frame_records.append({"frame": index, "png": self.recorder.image(png)})
             images.append({"type": "image_url", "image_url": {"url": data_url}})
+        if reflection:
+            data["attempt_history"] = self.evaluation.attempt_history()
+            data["attempt_actions"] = observation.attempt_actions()
         data["image_frames"] = [record["frame"] for record in frame_records]
         response_format = {
             "type": "json_schema",
@@ -126,9 +152,8 @@ class Agent:
                     if not isinstance(text, str) or not text.strip() or len(text) > 800:
                         raise ValueError("reflection must be nonblank and at most 800 characters")
                     patch = result["memory"]
-                    require_keys(patch, LIMITS)
-                    for layer, value in patch.items():
-                        memory_value(value, layer)
+                    require_keys(patch, ALL_LAYERS)
+                    self.memory.validate_patch(patch)
                     action = None
                 else:
                     action = Action.parse(result, self.env.buttons)
@@ -154,6 +179,7 @@ class Agent:
         while self.args.max_attempts is None or len(self.evaluation.attempts) < self.args.max_attempts:
             frame = self.env.reset()
             self.evaluation.start(self.env.position)
+            self.schedule.reset_attempt()
             attempt = self.evaluation.current
             observation = Observation(image_size=getattr(self.args, "image_size", None))
             observation.add_frame(0, frame)
@@ -194,7 +220,13 @@ class Agent:
                     self.recorder.event("attempt_end", **attempt)
                 print(f"  #{self.decisions:04d} call={call_id} {'+'.join(action.buttons) or 'release'} "
                       f"{executed}/{action.frames} frames | total={attempt['frames']} | {outcome}", flush=True)
-                event = self.schedule.after_action(attempt["decisions"], outcome)
+                event = self.schedule.after_action(
+                    attempt["decisions"],
+                    outcome,
+                    frames=attempt["frames"],
+                    best_prior_frames=self.evaluation.best_prior_frames(),
+                    completed_attempts=len(self.evaluation.completed_prior()),
+                )
                 if event:
                     reflection_id, _ = self.consult(event, observation, outcome)
                     print(f"  {event} recorded (call {reflection_id})", flush=True)

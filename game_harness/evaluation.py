@@ -26,6 +26,32 @@ class Evaluation:
         self.calls += 1
         self.latency_ms += latency
 
+    def completed_prior(self):
+        return [
+            attempt for attempt in self.attempts[:-1]
+            if attempt["outcome"] in ("cleared", "failed", "truncated")
+        ]
+
+    def best_prior_frames(self):
+        return max((attempt["frames"] for attempt in self.completed_prior()), default=0)
+
+    def attempt_history(self, limit=5):
+        prior = self.completed_prior()
+        recent = prior[-limit:]
+        best = max(prior, key=lambda attempt: attempt["frames"], default=None)
+        selected = []
+        if best is not None and best not in recent:
+            selected.append(best)
+        selected.extend(recent)
+        return {
+            "completed_attempts": len(prior),
+            "best_prior_frames": best["frames"] if best is not None else 0,
+            "recent": [
+                [item["attempt"], item["frames"], item["decisions"], item["outcome"]]
+                for item in selected
+            ],
+        }
+
     def summary(self):
         clears = sum(attempt["outcome"] == "cleared" for attempt in self.attempts)
         completed = sum(attempt["outcome"] in ("cleared", "failed", "truncated") for attempt in self.attempts)

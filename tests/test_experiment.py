@@ -16,7 +16,7 @@ import requests
 from game_harness.action import Action
 from game_harness.agent import Agent
 from game_harness.environment import MarioEnvironment
-from game_harness.memory import Memory
+from game_harness.memory import MAX_NOTES, Memory
 from game_harness.model import ModelClient, Reply
 from game_harness.observation import Observation
 from game_harness.recorder import Recorder
@@ -28,9 +28,15 @@ def decision(buttons, frames):
     return {"buttons": buttons, "frames": frames}
 
 
+def ops(add=(), update=(), remove=()):
+    return {"add": list(add), "update": list(update), "remove": list(remove)}
+
+
 def reflection(working=None, episodic=None, semantic=None):
     return {"reflection": "Model reflection", "memory": {
-        "working": working, "episodic": episodic, "semantic": semantic,
+        "working": working,
+        "episodic": ops() if episodic is None else episodic,
+        "semantic": ops() if semantic is None else semantic,
     }}
 
 
@@ -109,9 +115,9 @@ class HarnessTest(unittest.TestCase):
         model = FakeModel([
             decision(["left", "right"], 2),
             decision(["a", "left"], 12),
-            reflection("", "Episode from the model", "Lesson from the model"),
+            reflection("", ops(add=["Episode from the model"]), ops(add=["Lesson from the model"])),
             decision([], 1),
-            reflection(episodic=""),
+            reflection(episodic=ops(remove=["e1"])),
         ])
         agent = self.make_agent(model, env)
         self.assertEqual(agent.run(), "cleared")
@@ -124,7 +130,7 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(data[2]["outcome"], "failed")
         self.assertEqual(data[2]["recent_actions"], [[0, ["a", "left"], 12, 2, "failed"]])
         self.assertEqual(data[3]["frame"], 0)
-        self.assertEqual(data[3]["memory"]["episodic"], "Episode from the model")
+        self.assertEqual(data[3]["memory"]["episodic"], [{"id": "e1", "text": "Episode from the model"}])
         self.assertEqual(data[3]["memory"]["working"], "")
         self.assertNotIn("position", data[3])
         self.assertNotIn("furthest_x", data[3])
@@ -147,14 +153,14 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual((summary["attempts"], summary["game_frames"], summary["clear_rate"]), (2, 3, 0.5))
         self.assertEqual(summary["inference_calls"], 5)
         self.assertEqual(Memory(self.memory_file).snapshot(), {
-            "working": "", "episodic": "", "semantic": "Lesson from the model",
+            "working": "", "episodic": [], "semantic": [{"id": "s1", "text": "Lesson from the model"}],
         })
 
         restarted = FakeModel([decision([], 1), reflection()])
         second = self.make_agent(restarted, FakeEnvironment(["failed"]), max_attempts=1)
         self.assertEqual(second.run(), "attempt_budget_exhausted")
         first_input = json.loads(restarted.bodies[0]["messages"][1]["content"][0]["text"])
-        self.assertEqual(first_input["memory"]["semantic"], "Lesson from the model")
+        self.assertEqual(first_input["memory"]["semantic"], [{"id": "s1", "text": "Lesson from the model"}])
 
     def test_periodic_and_budget_reflections(self):
         model = FakeModel([decision([], 1), reflection(), decision(["right"], 2), reflection()])
@@ -206,7 +212,7 @@ class HarnessTest(unittest.TestCase):
                 if data["event"] == "decision":
                     result = decision(["right"], 60)
                 else:
-                    result = reflection(episodic="The attempt ended")
+                    result = reflection(episodic=ops(add=["The attempt ended"]))
                 return Reply(json.dumps(result))
 
         env = MarioEnvironment("SuperMarioBros-1-1-v0", False, 4, 60)
@@ -219,7 +225,7 @@ class HarnessTest(unittest.TestCase):
         starts = [item for item in self.events(agent, "model_request")
                   if item["user_data"]["event"] == "decision" and item["user_data"]["frame"] == 0]
         self.assertEqual(starts[0]["images"], starts[1]["images"])
-        self.assertEqual(starts[1]["user_data"]["memory"]["episodic"], "The attempt ended")
+        self.assertEqual(starts[1]["user_data"]["memory"]["episodic"], [{"id": "e1", "text": "The attempt ended"}])
 
     def test_model_wait_pumps_the_live_display(self):
         model = ModelClient("http://localhost:8080", "test", 1)
@@ -324,10 +330,117 @@ class HarnessTest(unittest.TestCase):
 
     def test_manual_memory_reset(self):
         memory = Memory(self.memory_file)
-        memory.update({"semantic": "Persist this", "working": "Only in this process"})
+        memory.update({"semantic": ops(add=["Persist this"]), "working": "Only in this process"})
         self.assertEqual(Memory(self.memory_file).snapshot()["working"], "")
-        self.assertEqual(Memory(self.memory_file, reset=True).snapshot()["semantic"], "")
-        self.assertEqual(Memory(self.memory_file).snapshot()["semantic"], "")
+        self.assertEqual(Memory(self.memory_file, reset=True).snapshot()["semantic"], [])
+        self.assertEqual(Memory(self.memory_file).snapshot()["semantic"], [])
+
+    def test_incremental_memory_ops_cap_reload_and_invalid_id_retry(self):
+        memory = Memory(self.memory_file)
+        # Add notes, deduplicate identical text, update, remove, and verify monotonic IDs across reload.
+        memory.update({"semantic": ops(add=["First", "First", "Second", "Third"])})
+        self.assertEqual([n["id"] for n in memory.snapshot()["semantic"]], ["s1", "s2", "s3"])
+        memory.update({"semantic": ops(update=[{"id": "s2", "text": "Second revised"}], remove=["s1"])})
+        self.assertEqual(memory.snapshot()["semantic"], [
+            {"id": "s2", "text": "Second revised"},
+            {"id": "s3", "text": "Third"},
+        ])
+        reloaded = Memory(self.memory_file)
+        reloaded.update({"semantic": ops(add=[f"Extra {i}" for i in range(4)])})
+        reloaded.update({"semantic": ops(add=[f"More {i}" for i in range(4)])})
+        reloaded.update({"semantic": ops(add=[f"Cap {i}" for i in range(3)])})
+        snap = reloaded.snapshot()["semantic"]
+        self.assertEqual(len(snap), MAX_NOTES)
+        self.assertEqual(snap[-1]["id"], "s14")
+        self.assertEqual(snap[0]["id"], "s5")
+
+        # Unknown note ID in reflection triggers format_error retry without mutating memory.
+        env = FakeEnvironment(["cleared"])
+        model = FakeModel([
+            decision(["right"], 1),
+            reflection(semantic=ops(remove=["s999"])),
+            reflection(semantic=ops(add=["Verified rule"])),
+        ])
+        agent = self.make_agent(model, env, format_retries=1)
+        self.assertEqual(agent.run(), "cleared")
+        responses = self.events(agent, "model_response")
+        self.assertEqual([r["status"] for r in responses], ["accepted", "invalid", "accepted"])
+        self.assertEqual(Memory(self.memory_file).snapshot()["semantic"][-1]["text"], "Verified rule")
+
+    def test_attempt_actions_merges_and_bounds_long_traces(self):
+        obs = Observation()
+        for i in range(45):
+            obs.add_action({
+                "start_frame": i * 10,
+                "selected": {"buttons": ["right"] if i % 2 == 0 else ["a"], "frames": 10},
+                "executed": {"frames": 10},
+                "outcome": "in_progress",
+            })
+        compressed = obs.attempt_actions(max_entries=10)
+        self.assertEqual(len(compressed), 11)
+        self.assertEqual(compressed[5], ["...", 35])
+        self.assertEqual(compressed[0][0], 0)
+        self.assertEqual(compressed[-1][0], 440)
+
+        obs2 = Observation()
+        for i, (btns, dur, out) in enumerate([
+            (["right"], 10, "in_progress"),
+            (["right"], 20, "in_progress"),
+            (["right", "a"], 15, "in_progress"),
+            (["right", "a"], 5, "failed"),
+        ]):
+            obs2.add_action({
+                "start_frame": i * 10,
+                "selected": {"buttons": btns, "frames": dur},
+                "executed": {"frames": dur},
+                "outcome": out,
+            })
+        self.assertEqual(obs2.attempt_actions(), [
+            [0, ["right"], 30, "in_progress"],
+            [20, ["right", "a"], 15, "in_progress"],
+            [30, ["right", "a"], 5, "failed"],
+        ])
+
+    def test_milestone_reflection_and_non_privileged_history(self):
+        # 2 short completed attempts (5 frames each -> best_prior_frames=5, threshold=65),
+        # then attempt 3 crosses threshold at frame 70 and triggers milestone_reflection once.
+        outcomes = (["in_progress"] * 4 + ["failed"]) * 2 + ["in_progress"] * 75 + ["cleared"]
+        env = FakeEnvironment(outcomes)
+        model = FakeModel([
+            decision(["right"], 5), reflection(),
+            decision(["right"], 5), reflection(),
+            decision(["right"], 60),
+            decision(["right", "a"], 10),
+            reflection(episodic=ops(add=["right+a cleared gap"])),
+            decision(["right"], 6),
+            reflection(),
+        ])
+        agent = self.make_agent(model, env, reflect_every=100)
+        self.assertEqual(agent.run(), "cleared")
+        reflections = self.events(agent, "reflection")
+        self.assertEqual([r["phase"] for r in reflections], [
+            "attempt_end_reflection",
+            "attempt_end_reflection",
+            "milestone_reflection",
+            "attempt_end_reflection",
+        ])
+        reqs = self.events(agent, "model_request")
+        decision_reqs = [r["user_data"] for r in reqs if r["user_data"]["event"] == "decision"]
+        milestone_req = [r["user_data"] for r in reqs if r["user_data"]["event"] == "milestone_reflection"][0]
+        for dr in decision_reqs:
+            self.assertNotIn("attempt_history", dr)
+            self.assertNotIn("attempt_actions", dr)
+        self.assertEqual(milestone_req["attempt_history"], {
+            "completed_attempts": 2,
+            "best_prior_frames": 5,
+            "recent": [[1, 5, 1, "failed"], [2, 5, 1, "failed"]],
+        })
+        self.assertEqual(milestone_req["attempt_actions"], [
+            [0, ["right"], 60, "in_progress"],
+            [60, ["right", "a"], 10, "in_progress"],
+        ])
+        for banned in ("start_x", "furthest_x", "forward_distance"):
+            self.assertNotIn(banned, json.dumps(milestone_req))
 
     def test_action_interface_bounds(self):
         self.assertEqual(Action.parse(decision([], 60), ("a", "b")).frames, 60)

@@ -28,17 +28,17 @@ A decision specifies a set of simultaneous buttons and an integer hold duration 
 
 ## Attempts, reflection, and memory
 
-A normal attempt starts with the environment's regular reset. Each valid action advances the decision count. Every 20 actions by default, the model gets a `periodic_reflection` event. A terminal game result or exhausted decision budget triggers `attempt_end_reflection`. The event identifies the task for the same model and system prompt.
+A normal attempt starts with the environment's regular reset. Each valid action advances the decision count. Every 20 actions by default, the model gets a `periodic_reflection` event. Once at least two attempts have completed, exceeding the prior best survival frames by at least 50% (and at least 60 frames) triggers a one-time `milestone_reflection` event for that attempt. A terminal game result or exhausted decision budget triggers `attempt_end_reflection`. The event identifies the task for the same model and system prompt.
 
-Reflection receives recent frames, action outcomes, and current memory. Ask the model to interpret the evidence, mark uncertain explanations as hypotheses, and decide what to retain or revise. The harness validates and stores what the model writes.
+Reflection receives recent frames, action outcomes, compressed full-attempt action history (`attempt_actions`), non-privileged prior attempt baselines (`attempt_history`, which never exposes `x_pos`), and current memory. Ask the model to interpret the evidence, record verified working strategies before analyzing failures, mark uncertain explanations as hypotheses, and decide what to retain or revise. The harness validates and stores what the model writes.
 
 | Memory | Purpose | Lifetime |
 | --- | --- | --- |
 | Working | Current observations, hypotheses, and experiments | In memory for the run, including subsequent attempts |
-| Episodic | Lessons tied to particular attempts | Persistent JSON |
-| Semantic | Findings the model believes may generalize | Persistent JSON |
+| Episodic | Lessons tied to particular attempts (`{id, text}` notes) | Persistent JSON |
+| Semantic | Findings the model believes may generalize (`{id, text}` notes) | Persistent JSON |
 
-For a memory update, `null` retains a layer, an empty string clears it, and text replaces it. A new process begins with empty working memory and loads episodic and semantic notes from the selected file. When an attempt fails, complete its terminal reflection before retrying from the normal start, subject to the experiment budget. A clear ends the run. Use separate memory files for independent runs and log deliberate resets.
+For `working` memory updates, `null` retains it, an empty string clears it, and text replaces it. `episodic` and `semantic` memory are structured `{id, text}` note lists updated incrementally via `add`, `update`, and `remove` operations so untouched notes are preserved automatically. A new process begins with empty working memory and loads episodic and semantic notes from the selected file. When an attempt fails, complete its terminal reflection before retrying from the normal start, subject to the experiment budget. A clear ends the run. Use separate memory files for independent runs and log deliberate resets.
 
 ## Audit and evaluation
 

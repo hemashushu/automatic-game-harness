@@ -13,6 +13,7 @@ class Observation:
         self.keep_actions = keep_actions
         self.frames = deque(maxlen=25)
         self.actions = []
+        self.all_actions = []
         self._png_cache = {}
 
     def add_frame(self, index, frame):
@@ -23,6 +24,7 @@ class Observation:
         self.frames.append((index, frame.copy()))
 
     def add_action(self, entry):
+        self.all_actions.append(entry)
         self.actions.append(entry)
         # Drop old records in chunks so the prefix remains stable across steps for KV caching.
         if len(self.actions) > self.max_actions:
@@ -34,6 +36,27 @@ class Observation:
              entry["executed"]["frames"], entry["outcome"]]
             for entry in self.actions
         ]
+
+    def attempt_actions(self, max_entries=40):
+        merged = []
+        for entry in self.all_actions:
+            buttons = entry["selected"]["buttons"]
+            executed = entry["executed"]["frames"]
+            outcome = entry["outcome"]
+            if (
+                merged
+                and merged[-1][3] == "in_progress"
+                and outcome == "in_progress"
+                and merged[-1][1] == buttons
+            ):
+                merged[-1][2] += executed
+            else:
+                merged.append([entry["start_frame"], list(buttons), executed, outcome])
+        if len(merged) > max_entries:
+            head = max_entries // 2
+            tail = max_entries - head
+            return [*merged[:head], ["...", len(merged) - max_entries], *merged[-tail:]]
+        return merged
 
     def _encode_frame(self, index, frame):
         cached = self._png_cache.get(index)
