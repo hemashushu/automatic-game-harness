@@ -1,4 +1,3 @@
-import base64
 import json
 from time import perf_counter
 
@@ -41,7 +40,6 @@ class Agent:
                 "buttons": {"type": "array", "items": {"type": "string", "enum": list(environment.buttons)},
                             "maxItems": len(environment.buttons)},
                 "frames": {"type": "integer", "minimum": 1, "maximum": MAX_HOLD_FRAMES},
-                "working_memory": nullable_memory("working"),
             }),
             "reflection": object_schema({
                 "reflection": {"type": "string", "minLength": 1, "maxLength": 800},
@@ -53,31 +51,36 @@ class Agent:
         reflection = event != "decision"
         schema_name = "reflection" if reflection else "decision"
         memory = self.memory.snapshot()
-        # Keep the parts that rarely change ahead of the rolling history for prefix caching.
+        # Order fields from least to most frequently changing to maximize KV prefix cache reuse.
         data = {
-            "available_buttons": list(self.env.buttons), "max_hold_frames": MAX_HOLD_FRAMES,
-            "event": event, "attempt": self.evaluation.current["attempt"],
-            "memory": {layer: memory[layer] for layer in ("episodic", "semantic", "working")},
-            "frame": self.evaluation.current["frames"], "outcome": outcome,
+            "available_buttons": list(self.env.buttons),
+            "max_hold_frames": MAX_HOLD_FRAMES,
+            "memory": {layer: memory[layer] for layer in ("semantic", "episodic", "working")},
+            "attempt": self.evaluation.current["attempt"],
             "recent_actions": observation.recent_actions(),
+            "event": event,
+            "outcome": outcome,
+            "frame": self.evaluation.current["frames"],
         }
         if reflection:
             offsets = (24, 12, 0)
+        elif self.args.observation_frames == 1:
+            offsets = (0,)
         elif self.args.observation_frames == 2:
             offsets = (8, 0)
         else:
             offsets = (8, 4, 0)
         images = []
         frame_records = []
-        for index, png in observation.sample(offsets):
+        for index, png, data_url in observation.sample_encoded(offsets):
             frame_records.append({"frame": index, "png": self.recorder.image(png)})
-            url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
-            images.append({"type": "image_url", "image_url": {"url": url}})
+            images.append({"type": "image_url", "image_url": {"url": data_url}})
         data["image_frames"] = [record["frame"] for record in frame_records]
         response_format = {
             "type": "json_schema",
             "json_schema": {"name": schema_name, "schema": self.schemas[schema_name], "strict": True},
         }
+        wait_callback = getattr(self.env, "pump_events", self.env.present) if self.env.visible else None
         for _ in range(self.args.format_retries + 1):
             call_id = self.evaluation.calls + 1
             user_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -98,7 +101,7 @@ class Agent:
             )
             start = perf_counter()
             try:
-                reply = self.model.request(body, self.env.present if self.env.visible else None)
+                reply = self.model.request(body, wait_callback)
             except (requests.RequestException, KeyboardInterrupt) as exc:
                 latency = (perf_counter() - start) * 1000
                 self.evaluation.model_call(latency)
@@ -129,7 +132,7 @@ class Agent:
                     action = None
                 else:
                     action = Action.parse(result, self.env.buttons)
-                    patch = {"working": memory_value(result["working_memory"], "working")}
+                    patch = None
             except ValueError as exc:
                 self.recorder.event("model_response", call_id=call_id, status="invalid", latency_ms=latency,
                                     raw_response=reply.content, raw_http=reply.raw_http, error=str(exc))
@@ -138,10 +141,10 @@ class Agent:
 
             self.recorder.event("model_response", call_id=call_id, status="accepted", latency_ms=latency,
                                 raw_response=reply.content, raw_http=reply.raw_http, parsed=result)
-            changes = self.memory.update(patch)
-            self.recorder.event("memory_update", call_id=call_id, proposed=patch, changes=changes,
-                                memory=self.memory.snapshot())
             if reflection:
+                changes = self.memory.update(patch)
+                self.recorder.event("memory_update", call_id=call_id, proposed=patch, changes=changes,
+                                    memory=self.memory.snapshot())
                 self.recorder.event("reflection", call_id=call_id, phase=event, outcome=outcome,
                                     text=result["reflection"])
             return call_id, action
@@ -152,7 +155,7 @@ class Agent:
             frame = self.env.reset()
             self.evaluation.start(self.env.position)
             attempt = self.evaluation.current
-            observation = Observation()
+            observation = Observation(image_size=getattr(self.args, "image_size", None))
             observation.add_frame(0, frame)
             self.recorder.event("attempt_start", attempt=attempt["attempt"], memory=self.memory.snapshot())
             self.env.present()
@@ -179,7 +182,7 @@ class Agent:
                     actual = {"buttons": list(action.buttons), "frames": executed}
                     entry = {"call_id": call_id, "start_frame": attempt["frames"] - executed,
                              "selected": action.as_dict(), "executed": actual, "outcome": outcome}
-                    observation.actions.append(entry)
+                    observation.add_action(entry)
                     index, png = observation.sample((0,))[0]
                     self.recorder.event("action_result", attempt=attempt["attempt"], **entry,
                                         end_frame=index, image=self.recorder.image(png))

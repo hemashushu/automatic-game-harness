@@ -25,7 +25,7 @@ Start the model server in the first terminal and leave it running. An existing s
 llama-server \
   -m models/Qwen3VL-4B-Instruct-Q4_K_M.gguf \
   --mmproj models/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf \
-  --alias mario-vlm --reasoning off -c 4096 -np 1 \
+  --alias mario-vlm --reasoning off -fa on -c 2048 -ub 1024 -np 1 \
   --host 127.0.0.1 --port 8080
 ```
 
@@ -47,7 +47,7 @@ uv run --locked --python 3.13 mario_agent.py \
   --memory-file memory/control-a.json --reset-memory --runs-dir runs/control-a
 ```
 
-Each action decision gets up to three screenshots by default. For a two-image comparison, use `--observation-frames 2`. Both settings cover the same range of recent game frames when enough history is available. The reflection schedule and observation format are described in the [design](DESIGN.md).
+Each action decision gets up to two screenshots resized to 192 × 192 by default. Use `--observation-frames 3` for a three-image comparison, `--observation-frames 1` for a single frame, and `--image-size native` to keep full emulator resolution. Both multi-frame settings cover the same range of recent game frames when enough history is available. The reflection schedule and observation format are described in the [design](DESIGN.md).
 
 By default, episodic and semantic notes are stored in `memory/<environment-id>.json` when the model updates them. Reuse the file to carry those notes into another run. The agent prints the path to its audit directory under `runs/`. Start with `summary.json` for outcomes and timings. Use `events.jsonl` and `call_id` to trace a controller action back to the model response, screenshots, and memory that informed it.
 

@@ -20,11 +20,11 @@ The model receives screenshots, its own recent actions and their outcomes, factu
 
 ## Observation and action protocol
 
-The system prompt lives in [`system_prompt.txt`](system_prompt.txt). The user message contains a JSON observation followed by screenshots ordered from oldest to newest. The `image_frames` array pairs the pictures with game frame numbers. The rolling action history contains up to 12 records in the form `[start_frame, buttons, requested_frames, executed_frames, outcome]`.
+The system prompt lives in [`system_prompt.txt`](system_prompt.txt). The user message contains a JSON observation followed by screenshots ordered from oldest to newest. The `image_frames` array pairs the pictures with game frame numbers. The rolling action history contains up to 12 records in the form `[start_frame, buttons, requested_frames, executed_frames, outcome]`, trimmed in chunks when full to preserve prompt prefix caching.
 
-At game frame `t`, the default decision request samples at `t-8`, `t-4`, and `t`. Two-image mode uses `t-8` and `t`. Reflection uses `t-24`, `t-12`, and `t`. At the start of an attempt, offsets fall back to the earliest available frame and each frame index appears once.
+At game frame `t`, the default two-image decision request samples at `t-8` and `t` (resized to `192x192` by default). Three-image mode uses `t-8`, `t-4`, and `t`; single-image mode uses `t`. Reflection uses `t-24`, `t-12`, and `t`. At the start of an attempt, offsets fall back to the earliest available frame and each frame index appears once.
 
-A decision specifies a set of simultaneous buttons and an integer hold duration from 1 to 60 game frames. An empty button list releases all buttons. Button names come from the adapter, with one entry per button and at most one direction on each axis. The decision may also update working memory. The next observation shows what actually happened after execution.
+A decision specifies a set of simultaneous buttons and an integer hold duration from 1 to 60 game frames. An empty button list releases all buttons. Button names come from the adapter, with one entry per button and at most one direction on each axis. Decisions return only `buttons` and `frames` in compact JSON; `working`, `episodic`, and `semantic` memory are updated during reflection. The next observation shows what actually happened after execution.
 
 ## Attempts, reflection, and memory
 

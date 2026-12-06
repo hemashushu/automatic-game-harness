@@ -1,6 +1,5 @@
-from concurrent.futures import Future, TimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass
-from threading import Thread
 
 import requests
 
@@ -21,13 +20,20 @@ class ModelClient:
         self.name = model
         self.timeout = timeout
         self.api_key = api_key
+        self.session = requests.Session()
+        self.session.trust_env = False
+        if self.api_key:
+            self.session.headers["Authorization"] = f"Bearer {self.api_key}"
+        self._executor = None
+
+    def close(self):
+        self.session.close()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
 
     def _post(self, body):
-        with requests.Session() as session:
-            session.trust_env = False
-            if self.api_key:
-                session.headers["Authorization"] = f"Bearer {self.api_key}"
-            response = session.post(self.url, json=body, timeout=(5, self.timeout))
+        response = self.session.post(self.url, json=body, timeout=(5, self.timeout))
         if not response.ok:
             return Reply(None, f"HTTP {response.status_code} from {self.url}", response.text)
         try:
@@ -44,15 +50,9 @@ class ModelClient:
             return self._post(body)
 
         # The main thread owns the game window. The worker only makes the HTTP request.
-        pending = Future()
-
-        def post():
-            try:
-                pending.set_result(self._post(body))
-            except Exception as exc:
-                pending.set_exception(exc)
-
-        Thread(target=post, daemon=True).start()
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1)
+        pending = self._executor.submit(self._post, body)
         while True:
             try:
                 return pending.result(timeout=0.05)

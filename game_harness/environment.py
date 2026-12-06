@@ -41,6 +41,15 @@ class MarioEnvironment:
         if self.visible:
             self.env.render()
 
+    def pump_events(self):
+        if not self.visible:
+            return
+        viewer = self.env.unwrapped.viewer
+        if viewer is not None and viewer.is_open:
+            viewer._window.dispatch_events()
+        else:
+            self.present()
+
     def resume_timing(self):
         self.next_frame = perf_counter()
 

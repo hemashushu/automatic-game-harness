@@ -1,14 +1,16 @@
 import base64
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import sleep
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
+from PIL import Image
 import requests
 
 from game_harness.action import Action
@@ -16,13 +18,14 @@ from game_harness.agent import Agent
 from game_harness.environment import MarioEnvironment
 from game_harness.memory import Memory
 from game_harness.model import ModelClient, Reply
+from game_harness.observation import Observation
 from game_harness.recorder import Recorder
 
 PROMPT = Path(__file__).resolve().parents[1].joinpath("system_prompt.txt").read_text()
 
 
-def decision(buttons, frames, working=None):
-    return {"buttons": buttons, "frames": frames, "working_memory": working}
+def decision(buttons, frames):
+    return {"buttons": buttons, "frames": frames}
 
 
 def reflection(working=None, episodic=None, semantic=None):
@@ -105,7 +108,7 @@ class HarnessTest(unittest.TestCase):
         env = FakeEnvironment(["in_progress", "failed", "cleared"])
         model = FakeModel([
             decision(["left", "right"], 2),
-            decision(["a", "left"], 12, "Working observation"),
+            decision(["a", "left"], 12),
             reflection("", "Episode from the model", "Lesson from the model"),
             decision([], 1),
             reflection(episodic=""),
@@ -220,6 +223,7 @@ class HarnessTest(unittest.TestCase):
 
     def test_model_wait_pumps_the_live_display(self):
         model = ModelClient("http://localhost:8080", "test", 1)
+        self.addCleanup(model.close)
         presented = []
 
         def post(_):
@@ -230,6 +234,93 @@ class HarnessTest(unittest.TestCase):
             reply = model.request({}, lambda: presented.append(True))
         self.assertEqual(reply.content, "response")
         self.assertTrue(presented)
+
+    def test_decision_rejects_extra_keys_and_preserves_reflection_working_memory(self):
+        env = FakeEnvironment(["in_progress", "cleared"])
+        model = FakeModel([
+            decision(["right"], 1),
+            reflection(working="Keep note"),
+            {"buttons": ["right"], "frames": 1, "working_memory": "Should fail"},
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(model, env, reflect_every=1, format_retries=1)
+        self.assertEqual(agent.run(), "cleared")
+        self.assertEqual(agent.memory.snapshot()["working"], "Keep note")
+        responses = self.events(agent, "model_response")
+        self.assertEqual([r["status"] for r in responses[:4]], ["accepted", "accepted", "invalid", "accepted"])
+
+    def test_prefix_cache_field_ordering(self):
+        env = FakeEnvironment(["cleared"])
+        model = FakeModel([{"buttons": [], "frames": 1}, reflection()])
+        agent = self.make_agent(model, env)
+        self.assertEqual(agent.run(), "cleared")
+        first_user = json.loads(model.bodies[0]["messages"][1]["content"][0]["text"])
+        self.assertEqual(
+            list(first_user.keys()),
+            ["available_buttons", "max_hold_frames", "memory", "attempt",
+             "recent_actions", "event", "outcome", "frame", "image_frames"],
+        )
+        self.assertEqual(list(first_user["memory"].keys()), ["semantic", "episodic", "working"])
+
+    def test_chunked_action_history_eviction(self):
+        obs = Observation()
+        for i in range(12):
+            obs.add_action({
+                "start_frame": i,
+                "selected": {"buttons": ["right"], "frames": 1},
+                "executed": {"frames": 1},
+                "outcome": "in_progress",
+            })
+        self.assertEqual(len(obs.actions), 12)
+        obs.add_action({
+            "start_frame": 12,
+            "selected": {"buttons": ["a"], "frames": 1},
+            "executed": {"frames": 1},
+            "outcome": "in_progress",
+        })
+        self.assertEqual(len(obs.actions), 6)
+        self.assertEqual([row[0] for row in obs.recent_actions()], [7, 8, 9, 10, 11, 12])
+
+    def test_image_resizing_and_encoding_cache(self):
+        obs = Observation(image_size=(192, 192))
+        large = np.zeros((240, 256, 3), dtype=np.uint8)
+        small = np.zeros((8, 8, 3), dtype=np.uint8)
+        obs.add_frame(0, large)
+        obs.add_frame(1, small)
+        with patch("game_harness.observation.Image.fromarray", wraps=Image.fromarray) as encode_mock:
+            first = obs.sample_encoded((1,))
+            second = obs.sample((1,))
+            self.assertEqual(encode_mock.call_count, 1)
+        self.assertEqual(first[0][1], second[0][1])
+        with Image.open(BytesIO(first[0][1])) as img:
+            self.assertEqual(img.size, (192, 192))
+        small_encoded = obs.sample_encoded((0,))
+        with Image.open(BytesIO(small_encoded[0][1])) as img:
+            self.assertEqual(img.size, (8, 8))
+
+    def test_model_client_reuses_session_and_closes(self):
+        model = ModelClient("http://localhost:8080", "test", 1)
+        mock_response = MagicMock(ok=True, text="{}")
+        mock_response.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+        with patch.object(model.session, "post", return_value=mock_response) as post_mock, \
+             patch.object(model.session, "close", wraps=model.session.close) as close_mock:
+            self.assertEqual(model.request({"a": 1}).content, "ok")
+            self.assertEqual(model.request({"a": 2}).content, "ok")
+            self.assertEqual(post_mock.call_count, 2)
+            model.close()
+            close_mock.assert_called_once()
+
+    def test_environment_pump_events_avoids_render(self):
+        env = MarioEnvironment("SuperMarioBros-1-1-v0", False, 4, 60)
+        self.addCleanup(env.close)
+        viewer = MagicMock(is_open=True)
+        env.visible = True
+        env.env.unwrapped.viewer = viewer
+        with patch.object(env, "present") as present_mock:
+            env.pump_events()
+        viewer._window.dispatch_events.assert_called_once()
+        present_mock.assert_not_called()
 
     def test_manual_memory_reset(self):
         memory = Memory(self.memory_file)
