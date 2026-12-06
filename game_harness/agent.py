@@ -51,7 +51,7 @@ class Agent:
         self.recorder = recorder
         self.prompt = prompt
         self.args = args
-        self.evaluation = Evaluation()
+        self.evaluation = Evaluation(environment.buttons)
         self.schedule = ReflectionSchedule(args.reflect_every)
         self.decisions = 0
         self.schemas = {
@@ -190,6 +190,7 @@ class Agent:
                 call_id, action = self.consult("decision", observation, "in_progress")
                 self.decisions += 1
                 attempt["decisions"] += 1
+                self.evaluation.record_action(action.buttons)
                 self.recorder.event("action_start", attempt=attempt["attempt"], call_id=call_id,
                                     start_frame=attempt["frames"], selected=action.as_dict())
                 outcome = "in_progress"

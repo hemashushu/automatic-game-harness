@@ -335,7 +335,7 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(Memory(self.memory_file, reset=True).snapshot()["semantic"], [])
         self.assertEqual(Memory(self.memory_file).snapshot()["semantic"], [])
 
-    def test_incremental_memory_ops_cap_reload_and_invalid_id_retry(self):
+    def test_incremental_memory_ops_upsert_cap_and_retry(self):
         memory = Memory(self.memory_file)
         # Add notes, deduplicate identical text, update, remove, and verify monotonic IDs across reload.
         memory.update({"semantic": ops(add=["First", "First", "Second", "Third"])})
@@ -345,27 +345,39 @@ class HarnessTest(unittest.TestCase):
             {"id": "s2", "text": "Second revised"},
             {"id": "s3", "text": "Third"},
         ])
+        # Unknown update ID upserts cleanly; unknown remove ID is a no-op; remove wins over update.
+        memory.update({"semantic": ops(
+            update=[{"id": "attempt_3", "text": "Upserted note"}, {"id": "s3", "text": "Ignored"}],
+            remove=["nonexistent", "s3"],
+        )})
+        self.assertEqual(memory.snapshot()["semantic"], [
+            {"id": "s2", "text": "Second revised"},
+            {"id": "s4", "text": "Upserted note"},
+        ])
         reloaded = Memory(self.memory_file)
         reloaded.update({"semantic": ops(add=[f"Extra {i}" for i in range(4)])})
         reloaded.update({"semantic": ops(add=[f"More {i}" for i in range(4)])})
         reloaded.update({"semantic": ops(add=[f"Cap {i}" for i in range(3)])})
         snap = reloaded.snapshot()["semantic"]
         self.assertEqual(len(snap), MAX_NOTES)
-        self.assertEqual(snap[-1]["id"], "s14")
-        self.assertEqual(snap[0]["id"], "s5")
+        self.assertEqual(snap[-1]["id"], "s15")
+        self.assertEqual(snap[0]["id"], "s8")
 
-        # Unknown note ID in reflection triggers format_error retry without mutating memory.
+        # Notes between 200 and 360 chars are accepted; >360 chars and blank notes trigger format_error retry.
+        long_note = "x" * 260
+        too_long_note = "y" * 361
         env = FakeEnvironment(["cleared"])
         model = FakeModel([
             decision(["right"], 1),
-            reflection(semantic=ops(remove=["s999"])),
-            reflection(semantic=ops(add=["Verified rule"])),
+            reflection(semantic=ops(add=[too_long_note])),
+            reflection(semantic=ops(add=["   "])),
+            reflection(semantic=ops(add=[long_note])),
         ])
-        agent = self.make_agent(model, env, format_retries=1)
+        agent = self.make_agent(model, env, format_retries=2)
         self.assertEqual(agent.run(), "cleared")
         responses = self.events(agent, "model_response")
-        self.assertEqual([r["status"] for r in responses], ["accepted", "invalid", "accepted"])
-        self.assertEqual(Memory(self.memory_file).snapshot()["semantic"][-1]["text"], "Verified rule")
+        self.assertEqual([r["status"] for r in responses], ["accepted", "invalid", "invalid", "accepted"])
+        self.assertEqual(Memory(self.memory_file).snapshot()["semantic"][-1]["text"], long_note)
 
     def test_attempt_actions_merges_and_bounds_long_traces(self):
         obs = Observation()
@@ -434,6 +446,7 @@ class HarnessTest(unittest.TestCase):
             "completed_attempts": 2,
             "best_prior_frames": 5,
             "recent": [[1, 5, 1, "failed"], [2, 5, 1, "failed"]],
+            "button_counts": {"left": 0, "right": 4, "a": 1},
         })
         self.assertEqual(milestone_req["attempt_actions"], [
             [0, ["right"], 60, "in_progress"],

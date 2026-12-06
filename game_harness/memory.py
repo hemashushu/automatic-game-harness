@@ -3,8 +3,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 WORKING_LIMIT = 480
-NOTE_LIMIT = 200
-MAX_NOTES = 10
+NOTE_LIMIT = 360
+MAX_NOTES = 8
 MAX_OPS = 4
 LONG_TERM = ("episodic", "semantic")
 ALL_LAYERS = ("working", "episodic", "semantic")
@@ -106,37 +106,33 @@ class Memory:
             if not isinstance(add_list, list) or len(add_list) > MAX_OPS:
                 raise ValueError(f"{layer}.add must be a list of at most {MAX_OPS} notes")
 
-            current_ids = {note["id"] for note in updated[layer]}
             remove_set = set()
             for nid in remove_list:
-                if not isinstance(nid, str) or nid not in current_ids:
-                    raise ValueError(f"unknown {layer} note id in remove: {nid!r}")
-                if nid in remove_set:
-                    raise ValueError(f"duplicate {layer} note id in remove: {nid!r}")
+                if not isinstance(nid, str) or not nid.strip():
+                    raise ValueError(f"{layer}.remove entries must be nonblank strings")
                 remove_set.add(nid)
 
-            updates_by_id = {}
+            notes = [note for note in updated[layer] if note["id"] not in remove_set]
+            notes_by_id = {note["id"]: note for note in notes}
+            upsert_texts = []
             for item in update_list:
                 if not isinstance(item, dict) or set(item) != {"id", "text"}:
                     raise ValueError(f"{layer}.update entries must have id and text")
                 nid = item["id"]
-                if not isinstance(nid, str) or nid not in current_ids:
-                    raise ValueError(f"unknown {layer} note id in update: {nid!r}")
+                if not isinstance(nid, str) or not nid.strip():
+                    raise ValueError(f"{layer}.update id must be a nonblank string")
+                text = note_text(item["text"], layer)
                 if nid in remove_set:
-                    raise ValueError(f"cannot both remove and update {layer} note id: {nid!r}")
-                if nid in updates_by_id:
-                    raise ValueError(f"duplicate {layer} note id in update: {nid!r}")
-                updates_by_id[nid] = note_text(item["text"], layer)
+                    continue
+                if nid in notes_by_id:
+                    notes_by_id[nid]["text"] = text
+                else:
+                    upsert_texts.append(text)
 
             add_texts = [note_text(raw, layer) for raw in add_list]
-
-            notes = [note for note in updated[layer] if note["id"] not in remove_set]
-            for note in notes:
-                if note["id"] in updates_by_id:
-                    note["text"] = updates_by_id[note["id"]]
             existing_texts = {note["text"] for note in notes}
             prefix = PREFIXES[layer]
-            for text in add_texts:
+            for text in [*upsert_texts, *add_texts]:
                 if text not in existing_texts:
                     notes.append({"id": f"{prefix}{next_ids[layer]}", "text": text})
                     next_ids[layer] += 1

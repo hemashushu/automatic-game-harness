@@ -30,7 +30,7 @@ A decision specifies a set of simultaneous buttons and an integer hold duration 
 
 A normal attempt starts with the environment's regular reset. Each valid action advances the decision count. Every 20 actions by default, the model gets a `periodic_reflection` event. Once at least two attempts have completed, exceeding the prior best survival frames by at least 50% (and at least 60 frames) triggers a one-time `milestone_reflection` event for that attempt. A terminal game result or exhausted decision budget triggers `attempt_end_reflection`. The event identifies the task for the same model and system prompt.
 
-Reflection receives recent frames, action outcomes, compressed full-attempt action history (`attempt_actions`), non-privileged prior attempt baselines (`attempt_history`, which never exposes `x_pos`), and current memory. Ask the model to interpret the evidence, record verified working strategies before analyzing failures, mark uncertain explanations as hypotheses, and decide what to retain or revise. The harness validates and stores what the model writes.
+Reflection receives recent frames, action outcomes, compressed full-attempt action history (`attempt_actions`), non-privileged prior attempt baselines and cumulative button counts (`attempt_history`, which never exposes `x_pos`), and current memory. Ask the model to interpret the evidence, record verified working strategies before analyzing failures, question rules that keep stalling, test underused buttons, mark uncertain explanations as hypotheses, and decide what to retain or revise. The harness validates and stores what the model writes.
 
 | Memory | Purpose | Lifetime |
 | --- | --- | --- |

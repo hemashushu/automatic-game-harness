@@ -1,8 +1,9 @@
 class Evaluation:
-    def __init__(self):
+    def __init__(self, buttons=()):
         self.attempts = []
         self.calls = 0
         self.latency_ms = 0.0
+        self.button_counts = {button: 0 for button in buttons}
 
     def start(self, position):
         self.attempts.append({
@@ -25,6 +26,10 @@ class Evaluation:
     def model_call(self, latency):
         self.calls += 1
         self.latency_ms += latency
+
+    def record_action(self, buttons):
+        for button in buttons:
+            self.button_counts[button] = self.button_counts.get(button, 0) + 1
 
     def completed_prior(self):
         return [
@@ -50,6 +55,7 @@ class Evaluation:
                 [item["attempt"], item["frames"], item["decisions"], item["outcome"]]
                 for item in selected
             ],
+            "button_counts": dict(self.button_counts),
         }
 
     def summary(self):
