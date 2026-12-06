@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="400" viewBox="0 0 920 400" fill="none">
+  <title>Automatic Game Harness — observe, act, reflect, remember</title>
+  <desc>A cream-colored hand-drawn game workstation: an observing eye, a platform game on a small monitor, a controller, and an open memory notebook connected by looping arrows.</desc>
+  <rect width="920" height="400" rx="24" fill="#FAF6ED"/>
+  <path d="M54 306C245 296 659 312 863 301" stroke="#E7DDCD" stroke-width="2" stroke-linecap="round"/>
+  <ellipse cx="443" cy="303" rx="187" ry="13" fill="#EEE6D8"/>
+  <ellipse cx="741" cy="289" rx="104" ry="10" fill="#EEE6D8"/>
+
+  <!-- Gentle, imperfect strokes give the illustration a pen-and-paper character. -->
+  <g stroke="#81776B" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Observation and the path into the game screen. -->
+    <path d="M68 177Q119 117 171 175Q119 225 68 177Z" fill="#F3EFE4"/>
+    <path d="M73 177Q118 125 165 175" stroke="#C9BAA7" stroke-width="1.2"/>
+    <path d="M121 150C90 149 92 200 120 200C150 202 149 150 121 150Z" fill="#BECBB8"/>
+    <path d="M120 164C108 163 107 187 120 187C134 187 133 164 120 164Z" fill="#81776B" stroke="none"/>
+    <circle cx="125" cy="169" r="4" fill="#FAF6ED" stroke="none"/>
+    <path d="M117 128L118 118M88 137L82 129M147 136L153 128" stroke="#B7A286"/>
+    <path d="M185 174C208 169 224 169 245 172" stroke="#B0BBA8" stroke-dasharray="3 8"/>
+    <path d="M236 165L247 172L236 178" stroke="#B0BBA8"/>
+
+    <!-- A small retro monitor, sketched rather than mechanically square. -->
+    <path d="M288 89Q285 77 302 76L557 79Q572 80 572 95L569 246Q569 258 555 259L301 257Q287 257 287 244Z" fill="#E5D8C4"/>
+    <path d="M295 87Q410 82 560 88" stroke="#F7F0E5" stroke-width="3"/>
+    <path d="M309 102Q427 98 548 104L547 229Q432 234 308 228Z" fill="#DCE5DD"/>
+    <path d="M317 111Q419 107 539 111" stroke="#F4F4E8" stroke-width="1.5"/>
+    <path d="M408 260L405 278L451 279L447 260" fill="#D6C8B3"/>
+    <path d="M386 280Q426 275 469 281L474 288L381 287Z" fill="#E5D8C4"/>
+    <path d="M531 244L543 244" stroke="#A8B699"/>
+    <circle cx="554" cy="244" r="2" fill="#B7A286" stroke="none"/>
+
+    <!-- Original platformer scene, with no game-specific hints or branding. -->
+    <g stroke-width="1.8">
+      <path d="M328 137C322 126 335 120 343 125C346 111 366 115 366 127C382 122 385 139 375 140L330 141" fill="#F7F5E9" stroke="#BECBC2"/>
+      <path d="M486 133C481 126 489 118 498 123C503 112 517 118 516 127C529 124 533 136 523 138L488 138" fill="#F7F5E9" stroke="#BECBC2"/>
+      <path d="M311 208L342 180L372 205L397 185L424 214L459 185L491 210L519 188L546 211" fill="#CBD6C5" stroke="none"/>
+      <path d="M310 211L367 210L368 230L309 228Z" fill="#D9C5AC"/>
+      <path d="M310 209Q339 206 368 208L368 214Q336 215 310 214" fill="#B6C4A7"/>
+      <path d="M473 192L547 190L547 229L474 230Z" fill="#D9C5AC"/>
+      <path d="M473 191Q508 187 547 189L547 197L474 198Z" fill="#B6C4A7"/>
+      <path d="M326 222L336 222M350 221L357 221M487 211L497 210M515 218L528 218" stroke="#C0A88B"/>
+      <path d="M382 183Q398 147 435 151" stroke="#B7A286" stroke-dasharray="2 6"/>
+      <path d="M429 146L437 151L430 156" stroke="#B7A286"/>
+      <circle cx="423" cy="163" r="8" fill="#E5C5AD"/>
+      <path d="M417 173L429 171L433 187L419 190Z" fill="#AEBEAE"/>
+      <path d="M418 179L409 184L405 178M430 177L439 174L442 165M423 190L416 198L408 197M431 188L438 194L445 189"/>
+      <path d="M414 159Q422 151 432 160" fill="#CDB99D"/>
+      <path d="M499 156Q508 147 515 157Q517 167 507 170Q498 167 499 156Z" fill="#E8D7AC" stroke="#BEAB85"/>
+    </g>
+
+    <!-- Controller: the model's hands. -->
+    <path d="M454 288C484 295 513 278 519 267C530 246 503 246 499 260" stroke="#B7A791" stroke-width="2"/>
+    <path d="M368 276Q361 275 358 285L352 306Q350 317 361 320L466 321Q478 320 475 307L469 286Q467 278 457 278Z" fill="#EFE6D7"/>
+    <path d="M377 288L386 288L386 296L395 296L395 304L386 304L386 312L377 312L377 304L369 304L369 296L377 296Z" fill="#B1B8A6" stroke-width="1.7"/>
+    <path d="M407 304L414 304M420 304L427 304" stroke="#B5A896" stroke-width="3"/>
+    <circle cx="443" cy="298" r="6" fill="#D8B4A0" stroke-width="1.7"/>
+    <circle cx="460" cy="293" r="6" fill="#D8B4A0" stroke-width="1.7"/>
+
+    <!-- Reflection travels toward persistent written memory. -->
+    <path d="M591 124C632 83 679 85 712 113" stroke="#AAB89E"/>
+    <path d="M701 111L715 116L713 102" stroke="#AAB89E"/>
+    <path d="M665 292C634 317 591 312 568 285" stroke="#C4AA91"/>
+    <path d="M568 298L565 282L580 286" stroke="#C4AA91"/>
+
+    <!-- Three memory slips and a gently curved open notebook. -->
+    <path d="M759 146L811 140L816 188L765 195Z" fill="#DED0BB"/>
+    <path d="M747 140L800 136L805 184L752 190Z" fill="#CAD4BE"/>
+    <path d="M734 134L788 132L790 181L737 184Z" fill="#EFE5CE"/>
+    <path d="M746 146L776 145M746 154L771 153M747 162L777 161" stroke="#C1B296" stroke-width="1.6"/>
+    <path d="M645 204Q688 189 731 210Q775 190 818 201L835 276Q780 265 739 286Q696 267 642 281Z" fill="#E2D0B6"/>
+    <path d="M652 196Q695 185 731 205Q771 185 810 194L824 266Q776 258 738 278Q695 259 650 271Z" fill="#FFF9EC"/>
+    <path d="M731 205Q733 239 738 278" stroke="#CAB89D"/>
+    <path d="M661 210Q688 202 715 215M662 218Q687 212 706 221M666 245Q690 239 717 251M667 254Q693 249 714 258" stroke="#CFC2AC" stroke-width="1.7"/>
+    <path d="M751 215Q776 205 800 210M753 225Q777 216 802 221M756 237Q779 229 804 233M758 247Q779 239 797 243" stroke="#CFC2AC" stroke-width="1.7"/>
+    <path d="M683 231L688 236L699 225" stroke="#A7B49B" stroke-width="2.2"/>
+    <path d="M778 265L781 288L788 282L794 286L789 263" fill="#C3CDB5" stroke="#A6B398" stroke-width="1.5"/>
+
+    <!-- Small botanical and pencil details echo an everyday paper notebook. -->
+    <path d="M202 287Q205 262 193 244M201 271Q181 271 183 257Q198 255 201 271M200 260Q215 259 215 246Q201 245 200 260" fill="#C8D0B9" stroke="#A2AE94" stroke-width="1.8"/>
+    <path d="M187 280L217 281L212 303L193 302Z" fill="#E5CDBA" stroke="#BCA58E" stroke-width="1.8"/>
+    <path d="M839 233L855 182L861 184L845 235L839 241Z" fill="#E4D2AE" stroke="#B5A184" stroke-width="1.6"/>
+    <path d="M839 241L841 234L845 235Z" fill="#81776B" stroke="none"/>
+    <path d="M260 120L263 109M256 114L268 116M820 105L823 95M817 99L827 102" stroke="#D8C7AA" stroke-width="1.8"/>
+  </g>
+
+  <g fill="#8D8375" font-family="Georgia, 'Times New Roman', serif" font-size="17" font-style="italic" text-anchor="middle">
+    <text x="120" y="249" transform="rotate(-3 120 249)">observe</text>
+    <text x="414" y="352" transform="rotate(1 414 352)">act &amp; explore</text>
+    <text x="653" y="69" transform="rotate(2 653 69)">reflect</text>
+    <text x="748" y="329" transform="rotate(-2 748 329)">remember</text>
+  </g>
+</svg>

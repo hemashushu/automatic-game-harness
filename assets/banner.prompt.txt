@@ -1,0 +1,17 @@
+Current banner design brief
+
+Format: editable, hand-authored SVG; no raster images or external resources.
+Source: assets/banner.svg, width 920, height 400, viewBox 0 0 920 400.
+PNG export: assets/banner.png, 920 x 400 pixels.
+README display: 460 x 200 CSS pixels, using the SVG directly.
+
+Style: hand-drawn line illustration with slightly irregular pen strokes, a
+Japanese-inspired cream palette, and muted sage, oatmeal, and pale apricot.
+Composition: a wide game research workstation showing an observation eye,
+a retro monitor with an original platformer, a controller, looping reflection
+arrows, and an open notebook with three memory slips. Small botanical and
+pencil details reinforce the quiet paper-and-notebook aesthetic.
+Labels: observe; act & explore; reflect; remember.
+
+Regenerate the PNG from the SVG with:
+rsvg-convert --width 920 --height 400 --output assets/banner.png assets/banner.svg

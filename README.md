@@ -1,6 +1,18 @@
-# Automatic Game Harness
+<h1 align="center">Automatic Game Harness</h1>
 
-*A vision-only, self-exploring game agent that learns through reflection and memory.*
+<p align="center">
+  <em>A vision-only, self-exploring game agent that learns through reflection and memory.</em>
+</p>
+
+<p align="center">
+  <img src="assets/banner.svg" width="460" height="200" alt="Hand-drawn game research workstation in soft cream colors, with an observation eye, a controller, and a memory notebook connected in a reflection loop">
+</p>
+
+<p align="center">
+  <a href="#setup">Quick Start</a> ·
+  <a href="DESIGN.md">Experiment Design</a> ·
+  <a href="CLI.md">CLI Reference</a>
+</p>
 
 This is an experimental harness that tests whether a vision-language model can figure out how to play a video game on its own. Running on an NES emulator (starting with Super Mario Bros. 1-1), the model sees screenshots, chooses controller buttons and hold durations, reflects on what happened, and builds up written memory notes across attempts—all without weight updates or game-specific hints.
 
