@@ -1,80 +1,80 @@
-# Command-line reference
+# CLI Reference
 
-Run the agent from the repository root after starting a compatible model server. See the [quick start](README.md#quick-start) for the local llama.cpp setup.
+Run `mario_agent.py` from the repository root:
 
 ```text
 uv run --locked --python 3.13 mario_agent.py [OPTIONS]
 ```
 
-All agent arguments are optional flags. The default command opens a live Super Mario Bros. 1-1 window and connects to the local `mario-vlm` model. Run `uv run --locked --python 3.13 mario_agent.py --help` for the terminal reference.
+All options are optional. Run `uv run --locked --python 3.13 mario_agent.py --help` to print the built-in help message.
 
-## Example runs
+## Common examples
 
-### Watch the agent with three screenshots per decision
+Connect to a local OpenAI-compatible API:
 
 ```bash
-uv run --locked --python 3.13 mario_agent.py --observation-frames 3
+LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \
+  --base-url http://localhost:8888/ \
+  --model unsloth/Qwen3.5-9B-GGUF:Q6_K
 ```
 
-### Run without a window and set both experiment limits
+Run headless with fixed attempt/decision limits and an isolated memory file:
 
 ```bash
 uv run --locked --python 3.13 mario_agent.py \
-  --display none --max-attempts 3 --max-decisions 300
+  --display none --max-attempts 5 --max-decisions 300 \
+  --memory-file memory/trial-a.json --reset-memory --runs-dir runs/trial-a
 ```
 
-### Start a comparison run with its own empty memory file
+Send 3 full-resolution screenshots per decision instead of the default 2 resized images:
 
 ```bash
-uv run --locked --python 3.13 mario_agent.py \
-  --memory-file memory/control-a.json --reset-memory --runs-dir runs/control-a
+uv run --locked --python 3.13 mario_agent.py --observation-frames 3 --image-size native
 ```
 
 ## Game and display options
 
-| Flag | Default | Behavior |
+| Option | Default | Description |
 | --- | --- | --- |
-| `--env ENV` | `SuperMarioBros-1-1-v0` | Select a Gymnasium environment. Use `SuperMarioBros-1-2-v0` for World 1-2. |
-| `--display {human,none}` | `human` | Open a live game window with `human`, or run headless with `none`. |
-| `--window-scale N` | `4` | Set the initial window scale as a positive integer. The default 1-1 window is 1024 × 960. |
-| `--fps N` | `60` | Set the target frame rate during action execution in window mode. Use a positive integer. The simulator pauses while waiting for the model. |
-| `--observation-frames {1,2,3}` | `2` | Set the maximum number of screenshots per action decision. |
-| `--image-size {WxH,native}` | `192x192` | Resize screenshots sent to the model to `WxH`, or pass `native` to keep full emulator resolution. |
-
-The default two-image setting samples the current game frame and the frame 8 steps earlier. The three-image setting adds the frame 4 steps earlier, and the single-image setting sends only the current frame. Early in an attempt, the agent sends only distinct frames that are available. Reflection has its own sampling schedule and uses up to three images. The model chooses each action's hold duration, from 1 to 60 game frames.
+| `--env ENV` | `SuperMarioBros-1-1-v0` | Gymnasium environment ID to run (for example, `SuperMarioBros-1-2-v0`). |
+| `--display {human,none}` | `human` | Show the live game window (`human`) or run headless without a window (`none`). |
+| `--window-scale N` | `4` | Scale factor for the live window. At `4`, the 256×240 NES screen opens at 1024×960. |
+| `--fps N` | `60` | Target frame rate while executing an action in `human` mode. Simulation pauses during model inference. |
+| `--observation-frames {1,2,3}` | `2` | Max screenshots sent per action decision: `1` (`t`), `2` (`t-8`, `t`), or `3` (`t-8`, `t-4`, `t`). |
+| `--image-size {WxH,native}` | `192x192` | Resize screenshots sent to the model to `WxH`, or pass `native` to keep the emulator's original resolution. |
 
 ## Experiment limits
 
-| Flag | Default | Behavior |
+| Option | Default | Description |
 | --- | --- | --- |
-| `--max-attempts N` | Unlimited | Cap the number of attempts started in a run. Use a positive integer. |
-| `--max-decisions N` | Unlimited | Cap accepted action decisions across attempts. Use a positive integer. |
-| `--reflect-every N` | `20` | Schedule a reflection every N accepted actions within the current attempt. Use a positive integer. |
-| `--format-retries N` | `2` | Allow N additional requests after invalid output from a decision or reflection. Use a nonnegative integer. |
+| `--max-attempts N` | Unlimited | Stop after running at most `N` attempts. |
+| `--max-decisions N` | Unlimited | Stop after `N` accepted action decisions across all attempts. |
+| `--reflect-every N` | `20` | Trigger a `periodic_reflection` every `N` accepted actions within an attempt. |
+| `--format-retries N` | `2` | Retry up to `N` extra times when the model returns invalid JSON or illegal values. |
 
-Reflections and format retries count toward recorded inference calls. The decision budget counts accepted actions. When game outcomes or the decision budget end an attempt, the agent requests a final reflection. A clear, an exhausted budget, a model service failure, or exhausted format retries ends the run. Press `Ctrl+C` or close the game window to stop manually.
+Reflections and retries also count toward `inference_calls` in `summary.json`. A run ends when the game is cleared, `--max-attempts` or `--max-decisions` is reached, retries run out, the API fails, or you press `Ctrl+C` / close the window.
 
-## Model connection
+## Model API connection
 
-The server must accept Chat Completions requests with multiple images and JSON Schema response formats.
+The target endpoint must be an OpenAI-compatible Chat Completions API that accepts multiple `image_url` inputs and `response_format` with `json_schema`.
 
-| Flag or environment variable | Default | Behavior |
+| Option / Env Var | Default | Description |
 | --- | --- | --- |
-| `--base-url URL` / `LLM_BASE_URL` | `http://127.0.0.1:8080/v1` | Set the base URL. The agent adds `/v1` if needed, then requests `/chat/completions`. |
-| `--model MODEL` / `LLM_MODEL` | `mario-vlm` | Select a model name or alias recognized by the server. |
-| `LLM_API_KEY` | Unset | Supply a bearer token for servers that require authentication. |
-| `--timeout SECONDS` | `120` | Set the HTTP read timeout in seconds. Positive decimals are allowed. The connection timeout is 5 seconds. |
-| `--temperature NUMBER` | `0.5` | Set sampling temperature between 0 and 2, inclusive. |
+| `--base-url URL` / `LLM_BASE_URL` | `http://127.0.0.1:8080/v1` | API base URL. `/v1` is appended automatically if missing, then `/chat/completions` is called. |
+| `--model MODEL` / `LLM_MODEL` | `mario-vlm` | Model name or ID expected by the API server. |
+| `LLM_API_KEY` | Unset | Bearer token sent in the `Authorization` header when set. |
+| `--timeout SECONDS` | `120` | HTTP read timeout in seconds (connection timeout is fixed at 5 seconds). |
+| `--temperature NUMBER` | `0.5` | Sampling temperature from `0` to `2`. |
 
-The `--base-url` and `--model` flags take precedence over their corresponding environment variables.
+Command-line flags (`--base-url`, `--model`) override `LLM_BASE_URL` and `LLM_MODEL`.
 
 ## Memory, logs, and help
 
-| Flag | Default | Behavior |
+| Option | Default | Description |
 | --- | --- | --- |
-| `--memory-file PATH` | `memory/<environment-id>.json` | Load episodic and semantic memory at startup and save updates to the same file. |
-| `--reset-memory` | Off | Empty the selected long-term memory file at startup. Pair it with a dedicated `--memory-file` when starting an independent trial. |
-| `--runs-dir PATH` | `runs` | Set the root directory for run artifacts. Each run gets its own subdirectory for the event log, screenshots, prompt copy, and summary. |
+| `--memory-file PATH` | `memory/<env>.json` | JSON file used to load and save `episodic` and `semantic` notes (`/` in `<env>` becomes `_`). |
+| `--reset-memory` | Off | Clear the selected memory file before starting the run. |
+| `--runs-dir PATH` | `runs` | Root directory where per-run folders (`events.jsonl`, `frames/`, `summary.json`) are saved. |
 | `-h`, `--help` | Off | Show command-line help and exit. |
 
-Relative paths resolve from the working directory. See the [design guide](GAME_HARNESS_DESIGN_GUIDE.md) for the observation format, memory lifecycle, and audit records.
+See [DESIGN.md](DESIGN.md) for how the observation loop, reflection triggers, and memory layers work.
