@@ -20,7 +20,7 @@ from game_harness.agent import Agent, detect_thinking_state, format_thinking_sta
 from game_harness.environment import MarioEnvironment
 from game_harness.memory import MAX_TOOL_CALLS_PER_ROUND, Memory, MemoryStore
 from game_harness.model import ModelClient, Reply
-from game_harness.observation import Observation
+from game_harness.observation import Observation, encode_scene_signature, scene_signature_similarity
 from game_harness.recorder import Recorder
 from cli import json_object_arg, parse_args
 
@@ -212,7 +212,7 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(agent.run(), "budget_exhausted")
         requests = self.events(agent, "model_request")
         self.assertEqual([r["user_data"]["image_frames"] for r in requests],
-                         [[0], [16, 24], [1, 13, 25]])
+                         [[0], [0, 24], [1, 13, 25]])
         self.assertEqual(requests[1]["user_data"]["recent_actions"], [[0, [], 24, 24, "in_progress"]])
         self.assertEqual(requests[1]["user_text"], model.bodies[1]["messages"][1]["content"][0]["text"])
 
@@ -304,7 +304,8 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(
             list(first_user.keys()),
             ["available_buttons", "max_hold_frames", "memory", "attempt",
-             "recent_actions", "event", "outcome", "frame", "held_buttons", "held_frames", "image_frames"],
+             "recent_actions", "event", "outcome", "frame", "held_buttons", "held_frames",
+             "scene_recall", "image_frames"],
         )
         self.assertEqual(list(first_user["memory"].keys()), ["goals", "active_context", "working"])
 
@@ -1151,6 +1152,150 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(snap["episodes"][0]["title"], "Flat tool episode")
         self.assertEqual(len(snap["goals"][0]["notes"]), 240)
         self.assertEqual(snap["pinned_ids"], ["e1"])
+
+    def test_multiscale_decision_offsets_adapt_to_action_duration(self):
+        obs = Observation()
+        self.assertEqual(obs.decision_offsets(1), (0,))
+        self.assertEqual(obs.decision_offsets(2), (12, 0))
+        self.assertEqual(obs.decision_offsets(3), (16, 6, 0))
+
+        for frames, exp2, exp3 in ((4, (12, 0), (16, 6, 0)), (12, (12, 0), (16, 6, 0)),
+                                   (20, (20, 0), (20, 6, 0)), (24, (24, 0), (24, 8, 0))):
+            obs.add_action({
+                "start_frame": 0,
+                "selected": {"buttons": ["right"], "frames": frames},
+                "executed": {"frames": frames},
+                "outcome": "in_progress",
+            })
+            self.assertEqual(obs.decision_offsets(1), (0,))
+            self.assertEqual(obs.decision_offsets(2), exp2)
+            self.assertEqual(obs.decision_offsets(3), exp3)
+
+    def test_visual_scene_signature_and_dynamic_scene_recall(self):
+        # Structured gradient + landmark patterns at native-like spatial layout.
+        scene_a = np.zeros((24, 32, 3), dtype=np.uint8)
+        scene_a[:, :16, 0] = 220
+        scene_a[4:12, 18:26, 1] = 240
+        scene_a[16:, :, 2] = 180
+        # Shifted horizontally by 2 pixels (still matches same landmark).
+        scene_a_shifted = np.roll(scene_a, 2, axis=1)
+        scene_b = np.zeros((24, 32, 3), dtype=np.uint8)
+        scene_b[2:18, 2:10, 2] = 230
+        scene_b[:, 20:, 1] = 210
+        solid_dark = np.full((24, 32, 3), 20, dtype=np.uint8)
+        solid_bright = np.full((24, 32, 3), 230, dtype=np.uint8)
+
+        sig_a = encode_scene_signature(scene_a)
+        sig_a_shift = encode_scene_signature(scene_a_shifted)
+        sig_b = encode_scene_signature(scene_b)
+        self.assertGreater(scene_signature_similarity(sig_a, sig_a_shift), 0.90)
+        self.assertLess(scene_signature_similarity(sig_a, sig_b), 0.60)
+        self.assertLess(
+            scene_signature_similarity(encode_scene_signature(solid_dark), encode_scene_signature(solid_bright)),
+            0.30,
+        )
+
+        # Remote update preserves original location sig; raw scene_sigs never leak into public views.
+        mem = Memory(self.memory_file)
+        saved_a = mem.upsert(
+            "skills",
+            "Scene A trick",
+            "Jump early before Goomba at landmark A",
+            status="verified",
+            scene_sigs=[sig_a],
+        )
+        mem.upsert(
+            "skills",
+            "Scene A trick",
+            "Jump 2 blocks early before Goomba at landmark A",
+            status="verified",
+            entry_id=saved_a["id"],
+            scene_sigs=[sig_b],
+        )
+        self.assertNotIn("scene_sigs", saved_a["entry"])
+        self.assertNotIn("scene_sigs", mem.get([saved_a["id"]])["entries"][0])
+        self.assertNotIn("scene_sigs", mem.fast_context()["active_context"][0])
+        self.assertNotIn("scene_sigs", mem.slow_context()["active_context"][0])
+        self.assertNotIn("scene_sigs", mem.snapshot()["skills"][0])
+        # Reload from disk and verify Scene A recalls s1 while Scene B does not.
+        reloaded = Memory(self.memory_file)
+        self.assertEqual([r["id"] for r in reloaded.recall_by_scene(sig_a_shift)], [saved_a["id"]])
+        self.assertEqual(reloaded.recall_by_scene(sig_b), [])
+
+        # End-to-end Agent run:
+        # Attempt 1 visits Scene A (failed -> saves k1 for Scene A, plus contradicted k2) then
+        # Attempt 2 visits Scene B (cleared -> pins s1 ONLY for Scene B, evicting Scene A from pinned_ids) ->
+        # Attempt 3 resets to Scene A: scene_recall must dynamically recall k1 (not contradicted k2)!
+        class SceneEnv(FakeEnvironment):
+            def __init__(self, script):
+                self.script = list(script)
+                self.idx = 0
+                self.resets = 0
+                self.executed = []
+                self.order = []
+
+            def reset(self):
+                self.resets += 1
+                self.position = 100
+                img, _ = self.script[self.idx]
+                self.idx += 1
+                return img
+
+            def step(self, buttons):
+                self.executed.append(buttons)
+                self.position += 1
+                img, outcome = self.script[self.idx]
+                self.idx += 1
+                return img, outcome
+
+        env = SceneEnv([
+            (scene_a, "in_progress"),  # Att 1 reset: Scene A
+            (scene_a, "failed"),       # Att 1 step 1: failed at Scene A
+            (scene_b, "in_progress"),  # Att 2 reset: Scene B
+            (scene_b, "failed"),       # Att 2 step 1: failed at Scene B (does not exit run)
+            (scene_a_shifted, "in_progress"),  # Att 3 reset: returns to shifted Scene A!
+            (scene_a_shifted, "cleared"),      # Att 3 step 1: cleared at Scene A
+        ])
+        model = FakeModel([
+            decision(["right"], 1),
+            reflection(
+                text="Learned Scene A rule; contradicted old myth",
+                tool_calls=[
+                    tool_call("memory_upsert", category="knowledge", title="Landmark A hazard",
+                              text="Hop early at red wall", status="verified"),
+                    tool_call("memory_upsert", category="knowledge", title="Bad myth at A",
+                              text="Run blindly", status="contradicted"),
+                ],
+            ),
+            decision(["right"], 1),
+            reflection(
+                text="Pinned Scene B only, replacing pinned Scene A",
+                tool_calls=[
+                    tool_call("memory_upsert", category="skills", title="Landmark B skill",
+                              text="Walk slowly past blue pillar", status="verified"),
+                    tool_call("pin_context", ids=["s1"]),
+                ],
+            ),
+            decision(["right", "a"], 1),
+            reflection(text="Recalled Scene A rule dynamically and cleared"),
+        ])
+        agent = self.make_agent(model, env, reflect_every=10, memory_reset=True)
+        # Ensure fresh memory without the pre-seed test entries above.
+        agent.memory = Memory(self.temp / "scene_agent_mem.json", reset=True)
+        buf = StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(agent.run(), "cleared")
+        out = buf.getvalue()
+        self.assertIn("[recall] scene matched: k1(", out)
+
+        reqs = self.events(agent, "model_request")
+        # Attempt 3 decision (reqs[4]) only has s1 in active_context, yet dynamically gets k1 in scene_recall!
+        att3_dec = reqs[4]["user_data"]
+        self.assertEqual([c["id"] for c in att3_dec["memory"]["active_context"]], ["s1"])
+        self.assertEqual([c["id"] for c in att3_dec["scene_recall"]], ["k1"])
+        # Attempt 3 reflection (reqs[5]) receives scene_matches containing k1 (and NOT contradicted k2).
+        att3_ref_mem = reqs[5]["user_data"]["memory"]
+        self.assertEqual([m["id"] for m in att3_ref_mem["scene_matches"]], ["k1"])
 
 
 if __name__ == "__main__":

@@ -1,10 +1,14 @@
 from abc import ABC, abstractmethod
+import binascii
 from collections import Counter
 import json
 import math
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+import zlib
+
+from .observation import decode_scene_signature, scene_signature_similarity
 
 SCHEMA_VERSION = 3
 WORKING_LIMIT = 480
@@ -16,6 +20,12 @@ SNIPPET_LIMIT = 140
 MAX_ENTRIES_PER_CATEGORY = 200
 MAX_TAGS = 6
 MAX_EVIDENCE_IDS = 6
+MAX_SCENE_SIGS = 3
+MAX_SCENE_RECALL = 3
+MAX_SLOW_SCENE_MATCHES = 5
+SCENE_RECALL_MIN_SIMILARITY = 0.86
+SCENE_SIG_DEDUP_SIMILARITY = 0.97
+SCENE_SIG_ATTACH_SIMILARITY = 0.80
 MAX_GOALS = 6
 MAX_PINNED = 5
 MAX_TOOL_CALLS_PER_ROUND = 6
@@ -125,6 +135,36 @@ def _normalize_status(value, category):
     return value
 
 
+def _normalize_scene_sigs(raw):
+    if not isinstance(raw, list):
+        return []
+    sigs = []
+    seen = set()
+    for item in raw:
+        if isinstance(item, str):
+            val = item.strip()
+            if val and val not in seen:
+                seen.add(val)
+                sigs.append(val)
+    return sigs[-MAX_SCENE_SIGS:]
+
+
+def _public_entry(entry):
+    return {
+        key: (list(value) if isinstance(value, list) else value)
+        for key, value in entry.items()
+        if key != "scene_sigs"
+    }
+
+
+def _storage_entry(entry):
+    return {
+        key: value
+        for key, value in entry.items()
+        if key != "category" and (key != "scene_sigs" or value)
+    }
+
+
 def _normalize_entry(raw, category):
     if not isinstance(raw, dict):
         raise ValueError(f"{category} entry must be an object")
@@ -143,6 +183,7 @@ def _normalize_entry(raw, category):
     tags = _normalize_tags(raw.get("tags"))
     status = _normalize_status(raw.get("status"), category)
     evidence_ids = _normalize_evidence_ids(raw.get("evidence_ids"))
+    scene_sigs = _normalize_scene_sigs(raw.get("scene_sigs"))
     return {
         "id": nid,
         "category": category,
@@ -151,6 +192,7 @@ def _normalize_entry(raw, category):
         "tags": tags,
         "status": status,
         "evidence_ids": evidence_ids,
+        "scene_sigs": scene_sigs,
     }
 
 
@@ -227,7 +269,7 @@ class MemoryStore(ABC):
         """Fetch full entries by ID in requested order."""
 
     @abstractmethod
-    def upsert(self, category, title, text, tags=None, status=None, evidence_ids=None, entry_id=None):
+    def upsert(self, category, title, text, tags=None, status=None, evidence_ids=None, entry_id=None, scene_sigs=None):
         """Insert or update an entry and return metadata about the change."""
 
     @abstractmethod
@@ -247,11 +289,21 @@ class MemoryStore(ABC):
         """Update the session-only working memory note."""
 
     @abstractmethod
+    def recall_by_scene(
+        self,
+        scene_sig,
+        limit=MAX_SCENE_RECALL,
+        min_similarity=SCENE_RECALL_MIN_SIMILARITY,
+        exclude_ids=(),
+    ):
+        """Recall relevant non-contradicted entries visually matching scene_sig."""
+
+    @abstractmethod
     def fast_context(self):
         """Return compact, KV-cache-friendly memory context for fast decisions."""
 
     @abstractmethod
-    def slow_context(self):
+    def slow_context(self, scene_sig=None):
         """Return summary indices and active state for slow-loop reflection."""
 
     @abstractmethod
@@ -379,13 +431,13 @@ class MemoryStore(ABC):
             raise ValueError("tool_calls must be a list")
         return [self.validate_tool_call(call) for call in calls[:MAX_TOOL_CALLS_PER_ROUND]]
 
-    def execute_tool(self, name, arguments):
+    def execute_tool(self, name, arguments, scene_sigs=None):
         if name == "memory_search":
             return self.search(**arguments)
         if name == "memory_get":
             return self.get(**arguments)
         if name == "memory_upsert":
-            return self.upsert(**arguments)
+            return self.upsert(**arguments, scene_sigs=scene_sigs)
         if name == "memory_delete":
             return self.delete(**arguments)
         if name == "goal_update":
@@ -406,6 +458,7 @@ class JsonMemoryStore(MemoryStore):
         self.entries = {category: [] for category in CATEGORIES}
         self._next_id = {category: 1 for category in CATEGORIES}
         self._next_goal_id = 1
+        self._sig_cache = {}
         if reset:
             self.save()
         elif self.path.exists():
@@ -511,19 +564,39 @@ class JsonMemoryStore(MemoryStore):
             "version": SCHEMA_VERSION,
             "goals": self.goals,
             "pinned_ids": self.pinned_ids,
-            "knowledge": [
-                {k: v for k, v in entry.items() if k != "category"}
-                for entry in self.entries["knowledge"]
-            ],
-            "skills": [
-                {k: v for k, v in entry.items() if k != "category"}
-                for entry in self.entries["skills"]
-            ],
-            "episodes": [
-                {k: v for k, v in entry.items() if k != "category"}
-                for entry in self.entries["episodes"]
-            ],
+            "knowledge": [_storage_entry(entry) for entry in self.entries["knowledge"]],
+            "skills": [_storage_entry(entry) for entry in self.entries["skills"]],
+            "episodes": [_storage_entry(entry) for entry in self.entries["episodes"]],
         })
+
+    def _decode_sig(self, sig):
+        if not isinstance(sig, str) or not sig:
+            return None
+        cached = self._sig_cache.get(sig)
+        if cached is not None:
+            return cached
+        try:
+            arr = decode_scene_signature(sig)
+        except (ValueError, zlib.error, binascii.Error):
+            return None
+        self._sig_cache[sig] = arr
+        return arr
+
+    def _merge_scene_sigs(self, existing_sigs, new_sigs):
+        merged = list(existing_sigs)
+        for sig in new_sigs:
+            arr = self._decode_sig(sig)
+            if arr is None:
+                continue
+            duplicate = False
+            for old_sig in merged:
+                old_arr = self._decode_sig(old_sig)
+                if old_arr is not None and scene_signature_similarity(old_arr, arr, max_dx=1) >= SCENE_SIG_DEDUP_SIMILARITY:
+                    duplicate = True
+                    break
+            if not duplicate:
+                merged.append(sig)
+        return merged[-MAX_SCENE_SIGS:]
 
     def _entry_index(self):
         index = {}
@@ -619,12 +692,12 @@ class JsonMemoryStore(MemoryStore):
         missing = []
         for nid in ids:
             if nid in index:
-                found.append(index[nid].copy())
+                found.append(_public_entry(index[nid]))
             else:
                 missing.append(nid)
         return {"entries": found, "missing": missing}
 
-    def upsert(self, category, title, text, tags=None, status=None, evidence_ids=None, entry_id=None):
+    def upsert(self, category, title, text, tags=None, status=None, evidence_ids=None, entry_id=None, scene_sigs=None):
         if category not in CATEGORIES:
             raise ValueError(f"category must be one of: {', '.join(CATEGORIES)}")
         norm_text = _normalize_text(text, "text")
@@ -632,6 +705,7 @@ class JsonMemoryStore(MemoryStore):
         norm_tags = _normalize_tags(tags)
         norm_status = _normalize_status(status, category)
         norm_evidence = _normalize_evidence_ids(evidence_ids)
+        incoming_sigs = _normalize_scene_sigs(scene_sigs)
 
         cat_list = self.entries[category]
         target = None
@@ -654,6 +728,21 @@ class JsonMemoryStore(MemoryStore):
             if norm_evidence:
                 merged_ev = list(dict.fromkeys([*target["evidence_ids"], *norm_evidence]))
                 target["evidence_ids"] = merged_ev[:MAX_EVIDENCE_IDS]
+            if incoming_sigs:
+                existing_sigs = target.get("scene_sigs", [])
+                if not existing_sigs:
+                    target["scene_sigs"] = self._merge_scene_sigs([], incoming_sigs)
+                else:
+                    # Only attach current-location signatures when visually near this entry's saved spot.
+                    same_spot = any(
+                        scene_signature_similarity(old_arr, new_arr) >= SCENE_SIG_ATTACH_SIMILARITY
+                        for old_sig in existing_sigs
+                        if (old_arr := self._decode_sig(old_sig)) is not None
+                        for new_sig in incoming_sigs
+                        if (new_arr := self._decode_sig(new_sig)) is not None
+                    )
+                    if same_spot:
+                        target["scene_sigs"] = self._merge_scene_sigs(existing_sigs, incoming_sigs)
             cat_list.remove(target)
             cat_list.append(target)
             action = "updated"
@@ -670,6 +759,7 @@ class JsonMemoryStore(MemoryStore):
                 "tags": norm_tags,
                 "status": norm_status,
                 "evidence_ids": norm_evidence,
+                "scene_sigs": self._merge_scene_sigs([], incoming_sigs),
             }
             cat_list.append(entry)
             if len(cat_list) > MAX_ENTRIES_PER_CATEGORY:
@@ -687,7 +777,7 @@ class JsonMemoryStore(MemoryStore):
             self.pinned_ids.append(entry["id"])
 
         self.save()
-        return {"id": entry["id"], "action": action, "entry": entry.copy()}
+        return {"id": entry["id"], "action": action, "entry": _public_entry(entry)}
 
     def delete(self, entry_id):
         deleted = False
@@ -738,6 +828,50 @@ class JsonMemoryStore(MemoryStore):
             self.working = working_value(value)
         return self.working
 
+    def recall_by_scene(
+        self,
+        scene_sig,
+        limit=MAX_SCENE_RECALL,
+        min_similarity=SCENE_RECALL_MIN_SIMILARITY,
+        exclude_ids=(),
+    ):
+        query_arr = self._decode_sig(scene_sig)
+        if query_arr is None or limit <= 0:
+            return []
+        exclude = set(exclude_ids or ())
+        matches = []
+        for category in CATEGORIES:
+            cat_bonus = 0.03 if category == "skills" else (0.015 if category == "knowledge" else 0.0)
+            for recency, entry in enumerate(self.entries[category]):
+                if entry["id"] in exclude or entry["status"] == "contradicted":
+                    continue
+                sigs = entry.get("scene_sigs")
+                if not sigs:
+                    continue
+                sims = [
+                    scene_signature_similarity(query_arr, sig_arr)
+                    for sig in sigs
+                    if (sig_arr := self._decode_sig(sig)) is not None
+                ]
+                if not sims:
+                    continue
+                sim = max(sims)
+                if sim < min_similarity:
+                    continue
+                status_bonus = 0.01 if entry["status"] == "verified" else 0.0
+                matches.append((sim + cat_bonus + status_bonus, recency, sim, entry))
+        matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [
+            {
+                "id": entry["id"],
+                "category": entry["category"],
+                "title": entry["title"],
+                "text": entry["text"],
+                "similarity": round(sim, 3),
+            }
+            for _, _, sim, entry in matches[:limit]
+        ]
+
     def fast_context(self):
         return {
             "goals": [goal.copy() for goal in self.goals if goal["status"] != "completed"],
@@ -753,7 +887,20 @@ class JsonMemoryStore(MemoryStore):
             "working": self.working,
         }
 
-    def slow_context(self):
+    def slow_context(self, scene_sig=None):
+        scene_matches = []
+        if scene_sig:
+            index = self._entry_index()
+            for item in self.recall_by_scene(scene_sig, limit=MAX_SLOW_SCENE_MATCHES):
+                entry = index.get(item["id"])
+                if entry is not None:
+                    scene_matches.append({
+                        "id": item["id"],
+                        "category": item["category"],
+                        "title": item["title"],
+                        "status": entry["status"],
+                        "similarity": item["similarity"],
+                    })
         return {
             "counts": {category: len(self.entries[category]) for category in CATEGORIES},
             "unresolved_count": sum(
@@ -764,7 +911,8 @@ class JsonMemoryStore(MemoryStore):
             ),
             "goals": [goal.copy() for goal in self.goals],
             "pinned_ids": list(self.pinned_ids),
-            "active_context": [entry.copy() for entry in self._pinned_entries()],
+            "active_context": [_public_entry(entry) for entry in self._pinned_entries()],
+            "scene_matches": scene_matches,
             "recent_index": {
                 "knowledge": [_entry_summary(e) for e in self.entries["knowledge"][-8:]],
                 "skills": [_entry_summary(e) for e in self.entries["skills"][-8:]],
@@ -779,9 +927,9 @@ class JsonMemoryStore(MemoryStore):
             "working": self.working,
             "goals": [goal.copy() for goal in self.goals],
             "pinned_ids": list(self.pinned_ids),
-            "knowledge": [entry.copy() for entry in self.entries["knowledge"]],
-            "skills": [entry.copy() for entry in self.entries["skills"]],
-            "episodes": [entry.copy() for entry in self.entries["episodes"]],
+            "knowledge": [_public_entry(entry) for entry in self.entries["knowledge"]],
+            "skills": [_public_entry(entry) for entry in self.entries["skills"]],
+            "episodes": [_public_entry(entry) for entry in self.entries["episodes"]],
         }
 
 

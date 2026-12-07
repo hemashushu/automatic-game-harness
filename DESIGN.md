@@ -11,7 +11,7 @@ In each run, the model sees the game screen, picks controller buttons, sees what
 To keep the test fair, the harness acts strictly as the eyes, hands, and notebook for the model:
 
 - **Two fixed system prompts ([`decision_prompt.txt`](decision_prompt.txt) and [`reflection_prompt.txt`](reflection_prompt.txt))**: Loaded once at startup and never changed during a run (SHA-256 hashes logged). Neither mentions Mario, enemies, pipes, or any game-specific rules; they only explain the general goal, input fields, and the JSON schema for decisions vs. reflections.
-- **Basic game state and screenshots**: Each decision receives recent screenshots (`256×240` native resolution by default, or nearest-neighbor resized when `--image-size` is set; 3 images at `t-8`, `t-4`, and `t` by default), the attempt number, current game frame, status (`in_progress`, `failed`, `cleared`, etc.), `held_buttons` and `held_frames` carried across consecutive actions, recent actions, and read-only fast-loop memory (`goals`, up to 5 pinned `active_context` entries, and `working`).
+- **Basic game state and screenshots**: Each decision receives a multi-scale window of recent screenshots (`256×240` native resolution by default, or nearest-neighbor resized when `--image-size` is set; 3 images at `(t-16, t-6, t)` scaling up to `(t-24, t-8, t)` after long actions by default), the attempt number, current game frame, status (`in_progress`, `failed`, `cleared`, etc.), `held_buttons` and `held_frames` carried across consecutive actions, recent actions, read-only fast-loop memory (`goals`, up to 5 pinned `active_context` entries, and `working`), plus `scene_recall` (entries dynamically recalled when the current screen visually matches a previously recorded scene).
 - **No hidden shortcuts or game spoilers**: The harness never reads emulator RAM to give hints, never runs look-ahead simulations or save-state branching, never injects scripted combos, and never overrides the model's button choices. The emulator's horizontal `x_pos` is recorded in the logs for offline evaluation only—it is never shown to the model.
 
 ## How a game step works
@@ -59,8 +59,17 @@ Inspired by mental-state-driven memory principles (MindMem, arXiv:2611.16223):
 
 ### Dual-speed tool architecture
 
-- **Slow loop (`reflection`, thinking enabled, default `max_tokens=8192`)**: Runs up to `3` tool rounds (`MAX_TOOL_CALLS_PER_ROUND = 6`) against `MemoryStore` using six tools—`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, and `pin_context`—receiving `slow_context()` (`counts`, `unresolved_count`, `recent_index`, `active_context`, `goals`, `working`).
-- **Fast loop (`decision`, thinking disabled by default)**: Remains completely tool-free and KV-cache-friendly, receiving only read-only `fast_context()` (`goals`, up to `5` curated entries in `active_context`, and `working`).
+- **Slow loop (`reflection`, thinking enabled, default `max_tokens=8192`)**: Runs up to `3` tool rounds (`MAX_TOOL_CALLS_PER_ROUND = 6`) against `MemoryStore` using six tools—`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, and `pin_context`—receiving `slow_context()` (`counts`, `unresolved_count`, `scene_matches`, `recent_index`, `active_context`, `goals`, `working`).
+- **Fast loop (`decision`, thinking disabled by default)**: Remains completely tool-free and KV-cache-friendly, receiving read-only `fast_context()` (`goals`, up to `5` curated entries in `active_context`, and `working`) alongside up to `3` location-recalled entries in `scene_recall`.
+
+### Pure-visual scene signatures (`scene_sigs`)
+
+To surface location-relevant notes automatically without reading emulator RAM or leaking coordinates:
+
+- **Encoding (`encode_scene_signature` in [`game_harness/observation.py`](game_harness/observation.py))**: Each frame is converted to RGB, downsampled to a `16×12` grid with `Image.Resampling.BOX` averaging, compressed from 576 raw `uint8` bytes via `zlib` (level 1), and ASCII base64-encoded (cached per frame index in `Observation`).
+- **Attachment (`reflection_scene_signatures` + `JsonMemoryStore.upsert`)**: During reflection, up to two deduplicated signatures from the current segment (`t-24` approach frame and `t` current frame, deduplicated at similarity `>= 0.97` with `max_dx=1`) are captured automatically. New entries store these signatures (up to `3` distinct signatures per entry); updates to an existing entry only append signatures when it has none yet or visually matches the current screen (`similarity >= 0.80`), preserving the original landmark of remotely updated entries.
+- **Matching & recall (`scene_signature_similarity` + `recall_by_scene`)**: Decoded `(12, 16, 3)` arrays are compared across horizontal column shifts `dx` in `[-3, +3]` (~19% screen width) using mean-centered cosine (Pearson) similarity, falling back to L1 similarity for uniform solid-color screens. Entries scoring `>= 0.86` (excluding `contradicted` entries and, in fast `decision` calls, already-pinned `active_context` IDs) are ranked with small category and verification bonuses (`skills > knowledge > episodes`, `verified > hypothesis`) into `scene_recall` (up to `3` entries in the dynamic tail of `decision` requests to preserve KV prefix caching) and `memory.scene_matches` (up to `5` compact summaries in `slow_context()`).
+- **Isolation**: `scene_sigs` are persisted in `memory/<env>.json` (omitted when empty) and stripped from all LLM-visible views (`fast_context`, `slow_context`, `get`, `search`) and `events.jsonl` snapshots.
 
 ## Logs and evaluation
 

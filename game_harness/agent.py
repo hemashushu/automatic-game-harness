@@ -118,6 +118,7 @@ class Agent:
         self.decisions = 0
         self._post_surprise_decision = False
         self._last_adaptive_decision = -ADAPTIVE_THINKING_COOLDOWN
+        self._last_recalled_ids = ()
         self._last_consult_meta = {}
         self.schemas = {
             "decision": object_schema({
@@ -171,25 +172,19 @@ class Agent:
     def consult(self, event, observation, outcome):
         reflection = event != "decision"
         schema_name = "reflection" if reflection else "decision"
+        current_sig = observation.current_scene_signature()
         # Order fields from least to most frequently changing to maximize KV prefix cache reuse.
         data = {
             "available_buttons": list(self.env.buttons),
             "max_hold_frames": MAX_HOLD_FRAMES,
-            "memory": self.memory.slow_context() if reflection else self.memory.fast_context(),
+            "memory": self.memory.slow_context(scene_sig=current_sig) if reflection else self.memory.fast_context(),
             "attempt": self.evaluation.current["attempt"],
             "recent_actions": observation.recent_actions(),
             "event": event,
             "outcome": outcome,
             "frame": self.evaluation.current["frames"],
         }
-        if reflection:
-            offsets = (24, 12, 0)
-        elif self.args.observation_frames == 1:
-            offsets = (0,)
-        elif self.args.observation_frames == 2:
-            offsets = (8, 0)
-        else:
-            offsets = (8, 4, 0)
+        offsets = (24, 12, 0) if reflection else observation.decision_offsets(self.args.observation_frames)
         images = []
         frame_records = []
         sampled = (
@@ -206,6 +201,16 @@ class Agent:
         else:
             data["held_buttons"] = observation.held_buttons()
             data["held_frames"] = observation.held_frames()
+            recalled = self.memory.recall_by_scene(
+                current_sig,
+                exclude_ids=getattr(self.memory, "pinned_ids", ()),
+            )
+            data["scene_recall"] = recalled
+            recalled_ids = tuple(item["id"] for item in recalled)
+            if recalled_ids and recalled_ids != self._last_recalled_ids:
+                summary = ", ".join(f"{item['id']}({item['similarity']:.2f})" for item in recalled)
+                print(f"  [recall] scene matched: {summary}", flush=True)
+            self._last_recalled_ids = recalled_ids
         data["image_frames"] = [record["frame"] for record in frame_records]
         response_format_mode = getattr(self.args, "response_format", "json_schema")
         if response_format_mode == "json_schema":
@@ -237,6 +242,7 @@ class Agent:
         system_prompt = self.prompts[schema_name]
         wait_callback = getattr(self.env, "pump_events", self.env.present) if self.env.visible else None
         total_rounds = MAX_REFLECTION_TOOL_ROUNDS if reflection else 1
+        reflection_sigs = observation.reflection_scene_signatures() if reflection else ()
         total_latency_ms = 0.0
         all_tools = []
         if reflection:
@@ -364,7 +370,7 @@ class Agent:
                     tool_results = []
                     mutated = False
                     for tc in parsed_result["tool_calls"]:
-                        out = self.memory.execute_tool(tc["name"], tc["arguments"])
+                        out = self.memory.execute_tool(tc["name"], tc["arguments"], scene_sigs=reflection_sigs)
                         tool_results.append({"name": tc["name"], "arguments": tc["arguments"], "result": out})
                         if tc["name"] not in READ_ONLY_TOOLS:
                             mutated = True
@@ -395,7 +401,7 @@ class Agent:
                     )
                     data.setdefault("tool_results", []).append({"round": round_idx + 1, "results": tool_results})
                     if mutated or parsed_result["working"] is not None:
-                        data["memory"] = self.memory.slow_context()
+                        data["memory"] = self.memory.slow_context(scene_sig=current_sig)
                     break
                 if adaptive_reason is not None:
                     self._last_adaptive_decision = self.decisions + 1
@@ -426,6 +432,7 @@ class Agent:
             self.schedule.reset_attempt()
             self._post_surprise_decision = False
             self._last_adaptive_decision = -ADAPTIVE_THINKING_COOLDOWN
+            self._last_recalled_ids = ()
             attempt = self.evaluation.current
             observation = Observation(image_size=getattr(self.args, "image_size", None))
             observation.add_frame(0, frame)

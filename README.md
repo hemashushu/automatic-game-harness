@@ -37,9 +37,6 @@ uv sync --locked --python 3.13
 
 The agent works with any OpenAI-compatible Chat Completions API that accepts multiple image inputs and structured JSON (`json_schema` or `json_object`). That can be a local inference server (such as llama.cpp, vLLM, or Unsloth Studio) or a remote API provider. Requests always send `"stream": false`.
 
-> [!IMPORTANT]
-> Turn off the model's thinking/reasoning mode for fast gameplay decisions—either in your server settings or with `--extra-body`. Leaving thinking on during every step adds heavy latency and can break compact JSON output. If you want deeper analysis without slowing down gameplay, you can re-enable thinking only during reflections with `--reflection-extra-body`.
-
 By default, the agent opens a live game window, sends three native-resolution screenshots per decision (`t-8`, `t-4`, and `t` — pass `--observation-frames 2` or `--image-size 192x192` for lower latency), and pauses the game while waiting for a reply. Close the window or press `Ctrl+C` to stop.
 
 ### Local API
@@ -49,7 +46,8 @@ Connect to a local OpenAI-compatible server on port `8888`:
 ```bash
 LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
   --base-url http://localhost:8888/ \
-  --model unsloth/Qwen3.5-9B-GGUF:Q6_K
+  --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL \
+  --reset-memory
 ```
 
 ### Remote API (DeepSeek)

@@ -51,7 +51,7 @@ uv run --locked --python 3.13 cli.py --observation-frames 2 --image-size 192x192
 | `--display {human,none}` | `human` | Show the live game window (`human`) or run headless without a window (`none`). |
 | `--window-scale N` | `4` | Scale factor for the live window. At `4`, the 256×240 NES screen opens at 1024×960. |
 | `--fps N` | `60` | Target frame rate while executing an action in `human` mode. Simulation pauses during model inference. |
-| `--observation-frames {1,2,3}` | `3` | Max screenshots sent per action decision: `1` (`t`), `2` (`t-8`, `t`), or `3` (`t-8`, `t-4`, `t`). |
+| `--observation-frames {1,2,3}` | `3` | Max screenshots sent per action decision using a multi-scale window scaled to prior action duration: `1` (`t`), `2` (`t-12..24`, `t`), or `3` (`t-16..24`, `t-6..8`, `t`). |
 | `--image-size {WxH,native}` | `native` | Keep the emulator's original resolution (`native`), or resize screenshots sent to the model to `WxH` (for example, `192x192`). |
 
 ## Experiment limits

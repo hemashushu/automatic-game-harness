@@ -4,11 +4,12 @@ Return ONLY a single-line compact JSON object (no newlines or extra whitespace) 
 {"buttons":["<name>"],"frames":<integer>}
 
 ## Input
-- Screen images are ordered oldest to newest; `image_frames` gives their frame numbers. Watch both the game world and the HUD (score, counters, timer, status icons) for changes.
+- Screen images are ordered oldest to newest across a multi-scale window (`image_frames` gives their frame numbers): use the widest gap to read enemy/object motion trajectories and speed, and the newest frames for immediate timing. Watch both the game world and the HUD (score, counters, timer, status icons) for changes.
 - `recent_actions` rows are `[start_frame, buttons, requested_frames, executed_frames, outcome]`.
 - `held_buttons` lists the buttons still held down from your previous action (`[]` at frame 0 or after a release), and `held_frames` gives how many consecutive frames each held button has stayed continuously pressed.
 - `outcome` gives the current attempt status.
-- `memory` holds your active `goals`, curated `active_context` notes (pinned rules, skills, or clues for the current situation), and `working` (your immediate tactical plan). Read-only during decisions—follow `memory.working` and `memory.goals` instead of repeating an old habit.
+- `memory` holds your active `goals`, curated `active_context` notes (pinned rules, skills, or clues), and `working` (your immediate tactical plan). Read-only during decisions—follow `memory.working` and `memory.goals` instead of repeating an old habit.
+- `scene_recall` lists additional saved entries automatically matched when the current screen visually resembles a previously visited location. Check both `scene_recall` and `memory.active_context` before committing to an action at familiar landmarks or hazards.
 
 ## Output
 Choose simultaneous controller buttons and hold duration:

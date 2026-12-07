@@ -1,6 +1,7 @@
 import base64
 from collections import deque
 from io import BytesIO
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -8,6 +9,54 @@ from PIL import Image
 SURPRISE_HIST_THRESHOLD = 0.25
 SURPRISE_PIXEL_THRESHOLD = 0.15
 STALL_PIXEL_THRESHOLD = 0.015
+SCENE_SIG_WIDTH = 16
+SCENE_SIG_HEIGHT = 12
+SCENE_SIG_MAX_DX = 3
+
+
+def encode_scene_signature(frame, width=SCENE_SIG_WIDTH, height=SCENE_SIG_HEIGHT):
+    """Compress a low-resolution spatial grid signature for pure-visual scene matching."""
+    img = Image.fromarray(frame).convert("RGB").resize((width, height), Image.Resampling.BOX)
+    raw = np.asarray(img, dtype=np.uint8).tobytes()
+    return base64.b64encode(zlib.compress(raw, level=1)).decode("ascii")
+
+
+def decode_scene_signature(sig, width=SCENE_SIG_WIDTH, height=SCENE_SIG_HEIGHT):
+    """Decode a base64+zlib scene signature into a float32 (H, W, 3) array."""
+    raw = zlib.decompress(base64.b64decode(sig.encode("ascii")))
+    expected = height * width * 3
+    if len(raw) != expected:
+        raise ValueError(f"expected {expected} scene signature bytes, got {len(raw)}")
+    return np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).astype(np.float32)
+
+
+def scene_signature_similarity(sig_a, sig_b, max_dx=SCENE_SIG_MAX_DX):
+    """Compute horizontal-shift-tolerant Pearson similarity in [-1, 1] between two signatures."""
+    arr_a = decode_scene_signature(sig_a) if isinstance(sig_a, str) else sig_a
+    arr_b = decode_scene_signature(sig_b) if isinstance(sig_b, str) else sig_b
+    width = arr_a.shape[1]
+    shift_limit = max(0, min(int(max_dx), width - 1))
+    best = -1.0
+    for dx in range(-shift_limit, shift_limit + 1):
+        if dx >= 0:
+            slice_a = arr_a[:, dx:width, :]
+            slice_b = arr_b[:, :width - dx, :]
+        else:
+            slice_a = arr_a[:, :width + dx, :]
+            slice_b = arr_b[:, -dx:width, :]
+        vec_a = slice_a.ravel() - slice_a.mean()
+        vec_b = slice_b.ravel() - slice_b.mean()
+        norm_a = float(np.linalg.norm(vec_a))
+        norm_b = float(np.linalg.norm(vec_b))
+        if norm_a < 1e-6 and norm_b < 1e-6:
+            score = 1.0 - float(np.abs(slice_a - slice_b).mean()) / 255.0
+        elif norm_a < 1e-6 or norm_b < 1e-6:
+            score = 0.0
+        else:
+            score = float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
+        if score > best:
+            best = score
+    return best
 
 
 def frame_hist_delta(first, second):
@@ -43,6 +92,7 @@ class Observation:
         self.actions = []
         self.all_actions = []
         self._png_cache = {}
+        self._scene_sig_cache = {}
         self.keyframes = []
         self._last_action_frame = None
         self.last_hist_delta = 0.0
@@ -53,7 +103,9 @@ class Observation:
         if len(self.frames) == self.frames.maxlen:
             evicted_index, _ = self.frames[0]
             self._png_cache.pop(evicted_index, None)
+            self._scene_sig_cache.pop(evicted_index, None)
         self._png_cache.pop(index, None)
+        self._scene_sig_cache.pop(index, None)
         copied = frame.copy()
         if self._last_action_frame is None:
             self._last_action_frame = copied
@@ -168,6 +220,44 @@ class Observation:
         encoded = (png_bytes, data_url)
         self._png_cache[index] = encoded
         return encoded
+
+    def decision_offsets(self, observation_frames):
+        """Return multi-scale frame offsets scaled to the previous action duration."""
+        last_exec = self.all_actions[-1]["executed"]["frames"] if self.all_actions else 0
+        if observation_frames == 1:
+            return (0,)
+        if observation_frames == 2:
+            far = max(12, min(24, last_exec))
+            return (far, 0)
+        far = max(16, min(24, last_exec))
+        mid = max(6, far // 3)
+        return (far, mid, 0)
+
+    def scene_signature_at(self, offset=0):
+        if not self.frames:
+            return None
+        index, frame = self.frames[max(0, len(self.frames) - 1 - offset)]
+        cached = self._scene_sig_cache.get(index)
+        if cached is not None:
+            return cached
+        sig = encode_scene_signature(frame)
+        self._scene_sig_cache[index] = sig
+        return sig
+
+    def current_scene_signature(self):
+        return self.scene_signature_at(0)
+
+    def reflection_scene_signatures(self, approach_offset=24, dedup_similarity=0.97):
+        """Return up to two deduplicated visual signatures covering segment entry and end."""
+        current_sig = self.scene_signature_at(0)
+        if current_sig is None:
+            return []
+        approach_sig = self.scene_signature_at(approach_offset)
+        if approach_sig is None or approach_sig == current_sig:
+            return [current_sig]
+        if scene_signature_similarity(approach_sig, current_sig, max_dx=1) >= dedup_similarity:
+            return [current_sig]
+        return [approach_sig, current_sig]
 
     def sample_encoded(self, offsets):
         samples = {}
