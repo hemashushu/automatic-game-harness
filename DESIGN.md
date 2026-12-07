@@ -19,27 +19,28 @@ To keep the test fair, the harness acts strictly as the eyes, hands, and noteboo
 1. The game pauses while the model looks at the current state and returns a compact JSON action: which buttons to press (`buttons`) and how many game frames to hold them (`frames`, from 1 to 24). Returning `[]` releases all buttons.
 2. Keeping the same button listed across consecutive actions holds that button down continuously without releasing it.
 3. The harness runs the emulator one frame at a time for that duration (stopping early if the attempt ends), records the actual frames executed, and pauses again for the next decision.
-4. If the model returns invalid JSON or an illegal button combination, the harness sends the error message back and allows a small number of retries (`--format-retries`). If decision retries run out or the API server fails, the run stops; if reflection format retries run out, that reflection is skipped so gameplay continues.
+4. If the model returns invalid JSON or an illegal button combination, the harness sends the error message back and allows a small number of retries (`--format-retries`). If decision retries run out or the API server fails, the run stops; if reflection format retries run out, that reflection is skipped so gameplay continues. When `--reflection-extra-body` is configured, `--adaptive-thinking` (enabled by default) temporarily enables thinking for single high-risk decisions—after a visual stall, right after a `surprise_reflection`, or when approaching a recurring prior failure frame zone—with automatic fallback to base `--extra-body` on retry.
 
 ## Reflection and memory
 
 Every so often, the harness asks the model to pause and reflect instead of picking a button:
 
+- **`surprise_reflection`**: Triggered automatically (with cooldown) when an action causes a sharp pure-visual scene/palette transition.
 - **`periodic_reflection`**: Every 20 actions by default (`--reflect-every`).
 - **`milestone_reflection`**: Once per attempt (after at least 2 completed attempts) if the model survives significantly longer than its previous best (`max(best_prior_frames + 60, int(best_prior_frames * 1.5))`), so it can capture what worked while it is still fresh.
 - **`attempt_end_reflection`**: Whenever an attempt ends in a clear, failure, timeout, or budget limit.
 
-During reflection, the model gets up to 3 screenshots (`t-24`, `t-12`, and `t`), a compressed log of all actions from frame 0 of the current attempt (`attempt_actions`), and non-privileged history from earlier attempts (`attempt_history`, including past survival frame counts and cumulative `button_counts` so it can notice underused buttons).
+During reflection, the model gets up to 3 trailing screenshots (`t-24`, `t-12`, and `t`) plus up to 2 high-change keyframes retained from earlier in the current segment, a compressed log of all actions from frame 0 of the current attempt (`attempt_actions`), and non-privileged history from earlier attempts (`attempt_history`, including past survival frame counts and cumulative `button_counts` so it can notice underused buttons).
 
 The model maintains three layers of notes:
 
 | Layer | Purpose | How it is stored |
 | --- | --- | --- |
 | `working` | Short scratchpad for the current experiment | Kept in memory for the current run (`null` keeps it, `""` clears it, text replaces it; up to 480 chars) |
-| `episodic` | What happened in specific attempts | Saved to JSON as up to 8 `{id, text}` notes (360 chars max each) |
-| `semantic` | General rules the model thinks it has learned | Saved to JSON as up to 8 `{id, text}` notes (360 chars max each) |
+| `episodic` | What happened in specific attempts | Saved to JSON as up to 12 `{id, text}` notes (360 chars max each) |
+| `semantic` | General rules the model thinks it has learned | Saved to JSON as up to 12 `{id, text}` notes (360 chars max each) |
 
-Long-term notes (`episodic` and `semantic`) are updated incrementally with `add`, `update`, and `remove` operations so a single reflection cannot accidentally wipe out everything learned in earlier attempts.
+Long-term notes (`episodic` and `semantic`) are updated incrementally with `add`, `update`, and `remove` operations so a single reflection cannot accidentally wipe out everything learned in earlier attempts. Updating an existing note refreshes it to the end of its layer (LRU-style) so frequently verified core rules are protected from capacity eviction.
 
 ## Logs and evaluation
 

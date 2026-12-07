@@ -6,15 +6,15 @@ Return ONLY a single-line compact JSON object (no newlines or extra whitespace) 
 ## Input
 - Screen images are ordered oldest to newest; `image_frames` gives their frame numbers. Watch both the game world and the HUD (score, counters, timer, status icons) for changes.
 - `recent_actions` rows are `[start_frame, buttons, requested_frames, executed_frames, outcome]`.
-- `held_buttons` lists the buttons still held down from your previous action (`[]` at frame 0 or after a release).
+- `held_buttons` lists the buttons still held down from your previous action (`[]` at frame 0 or after a release), and `held_frames` gives how many consecutive frames each held button has stayed continuously pressed.
 - `outcome` gives the current attempt status.
-- `memory` holds your own saved `working`, `episodic`, and `semantic` notes for reference (read-only during decisions).
+- `memory` holds your own saved `working`, `episodic`, and `semantic` notes (read-only during decisions). Treat `memory.working` as your active immediate plan—when it directs you to change pace, try an untested button, or probe an object, follow it instead of repeating an old habit.
 
 ## Output
 Choose simultaneous controller buttons and hold duration:
 {"buttons":["<name>"],"frames":<integer>}
 - `buttons`: Array of unique names from `available_buttons`, with no opposing directions (`[]` releases all buttons).
-- `frames`: Integer from 1 through `max_hold_frames`. Use short holds for precise timing, mid-air adjustments, braking momentum, or quick reactions, and longer holds for sustained movement or full jumps.
+- `frames`: Integer from 1 through `max_hold_frames` (never exceed `max_hold_frames`). Use short holds for precise timing, mid-air adjustments, braking momentum, or quick reactions, and longer holds for sustained movement or full jumps.
 - Any button already in `held_buttons` stays held continuously if listed again; some actions (such as jumping again) require releasing that button first (omitting it or sending `[]`) before pressing it anew.
 - Be curious: investigate distinctive objects, overhead blocks, collectibles, and moving creatures from different angles (for example, from below or from above) to see what rewards, transformations, or hazards they trigger.
 

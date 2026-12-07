@@ -76,7 +76,7 @@ class FakeEnvironment:
 
     def reset(self):
         self.resets += 1
-        self.position = 700
+        self.position = 800
         self.order.append("reset")
         return self.image()
 
@@ -280,7 +280,7 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(
             list(first_user.keys()),
             ["available_buttons", "max_hold_frames", "memory", "attempt",
-             "recent_actions", "event", "outcome", "frame", "held_buttons", "image_frames"],
+             "recent_actions", "event", "outcome", "frame", "held_buttons", "held_frames", "image_frames"],
         )
         self.assertEqual(list(first_user["memory"].keys()), ["semantic", "episodic", "working"])
 
@@ -355,10 +355,11 @@ class HarnessTest(unittest.TestCase):
         # Add notes, deduplicate identical text, update, remove, and verify monotonic IDs across reload.
         memory.update({"semantic": ops(add=["First", "First", "Second", "Third"])})
         self.assertEqual([n["id"] for n in memory.snapshot()["semantic"]], ["s1", "s2", "s3"])
+        self.assertEqual(MAX_NOTES, 12)
         memory.update({"semantic": ops(update=[{"id": "s2", "text": "Second revised"}], remove=["s1"])})
         self.assertEqual(memory.snapshot()["semantic"], [
-            {"id": "s2", "text": "Second revised"},
             {"id": "s3", "text": "Third"},
+            {"id": "s2", "text": "Second revised"},
         ])
         # Unknown update ID upserts cleanly; unknown remove ID is a no-op; remove wins over update.
         memory.update({"semantic": ops(
@@ -377,6 +378,15 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(len(snap), MAX_NOTES)
         self.assertEqual(snap[-1]["id"], f"s{5 + MAX_NOTES}")
         self.assertEqual(snap[0]["id"], "s6")
+        # Updating s6 moves it to the tail so adding another note evicts untouched s7 while keeping s6.
+        reloaded.update({"semantic": ops(update=[{"id": "s6", "text": "Core rule refreshed"}], add=["Newer note"])})
+        refreshed = reloaded.snapshot()["semantic"]
+        self.assertEqual(len(refreshed), MAX_NOTES)
+        self.assertEqual(refreshed[0]["id"], "s8")
+        self.assertEqual(refreshed[-2:], [
+            {"id": "s6", "text": "Core rule refreshed"},
+            {"id": "s18", "text": "Newer note"},
+        ])
 
         # Overlong notes are clipped to 360 chars and accepted; blank notes still trigger format_error retry.
         long_note = "x" * 260
@@ -428,9 +438,9 @@ class HarnessTest(unittest.TestCase):
                 "outcome": out,
             })
         self.assertEqual(obs2.attempt_actions(), [
-            [0, ["right"], 30, "in_progress"],
-            [20, ["right", "a"], 15, "in_progress"],
-            [30, ["right", "a"], 5, "failed"],
+            [0, ["right"], 30, 2, "in_progress"],
+            [20, ["right", "a"], 15, 1, "in_progress"],
+            [30, ["right", "a"], 5, 1, "failed"],
         ])
 
     def test_milestone_reflection_and_non_privileged_history(self):
@@ -473,8 +483,8 @@ class HarnessTest(unittest.TestCase):
             "button_counts": {"left": 0, "right": 6, "a": 1},
         })
         self.assertEqual(milestone_req["attempt_actions"], [
-            [0, ["right"], 60, "in_progress"],
-            [60, ["right", "a"], 10, "in_progress"],
+            [0, ["right"], 60, 3, "in_progress"],
+            [60, ["right", "a"], 10, 1, "in_progress"],
         ])
         for banned in ("start_x", "furthest_x", "forward_distance"):
             self.assertNotIn(banned, json.dumps(milestone_req))
@@ -658,9 +668,216 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(agent.run(), "cleared")
         reqs = [r["user_data"] for r in self.events(agent, "model_request")]
         self.assertEqual(reqs[0]["held_buttons"], [])
+        self.assertEqual(reqs[0]["held_frames"], {})
         self.assertEqual(reqs[1]["held_buttons"], ["right", "a"])
+        self.assertEqual(reqs[1]["held_frames"], {"right": 2, "a": 2})
         self.assertEqual(reqs[2]["held_buttons"], [])
+        self.assertEqual(reqs[2]["held_frames"], {})
         self.assertNotIn("held_buttons", reqs[3])
+        self.assertNotIn("held_frames", reqs[3])
+
+    def test_visual_surprise_trigger_and_cooldown(self):
+        class SurpriseEnv(FakeEnvironment):
+            def __init__(self, frame_values, outcomes):
+                super().__init__(outcomes)
+                self.frame_values = list(frame_values)
+                self.step_idx = 0
+
+            def reset(self):
+                self.resets += 1
+                self.position = 40
+                self.step_idx = 0
+                return np.full((8, 8, 3), self.frame_values[0], dtype=np.uint8)
+
+            def step(self, buttons):
+                self.executed.append(buttons)
+                self.step_idx += 1
+                val = self.frame_values[self.step_idx]
+                return np.full((8, 8, 3), val, dtype=np.uint8), next(self.outcomes)
+
+        # Frame transitions: 0 -> 240 (surprise!) -> 0 (within cooldown, no surprise) -> 0 (clear)
+        env = SurpriseEnv([0, 240, 0, 0], ["in_progress", "in_progress", "cleared"])
+        model = FakeModel([
+            decision(["right"], 1),
+            reflection(working="Surprise seen"),
+            decision(["right"], 1),
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(
+            model,
+            env,
+            reflect_every=10,
+            extra_body={"thinking": {"type": "disabled"}},
+            reflection_extra_body={"thinking": {"type": "enabled"}},
+        )
+        self.assertEqual(agent.run(), "cleared")
+        reflections = self.events(agent, "reflection")
+        self.assertEqual([r["phase"] for r in reflections], ["surprise_reflection", "attempt_end_reflection"])
+        reqs = self.events(agent, "model_request")
+        # Post-surprise decision (#2) uses adaptive thinking with 3072 max_tokens, #3 returns to fast mode.
+        self.assertEqual(reqs[2]["adaptive_reason"], "post_surprise")
+        self.assertEqual(reqs[2]["extra_body"], {"thinking": {"type": "enabled"}})
+        self.assertEqual(reqs[2]["max_tokens"], 3072)
+        self.assertIsNone(reqs[3]["adaptive_reason"])
+        self.assertEqual(reqs[3]["extra_body"], {"thinking": {"type": "disabled"}})
+        self.assertEqual(reqs[3]["max_tokens"], 768)
+
+    def test_reflection_includes_high_delta_keyframes_and_clears_after(self):
+        class SpikeEnv(FakeEnvironment):
+            def __init__(self, outcomes):
+                super().__init__(outcomes)
+                self.step_idx = 0
+
+            def reset(self):
+                self.resets += 1
+                self.position = 40
+                self.step_idx = 0
+                return np.zeros((8, 8, 3), dtype=np.uint8)
+
+            def step(self, buttons):
+                self.executed.append(buttons)
+                self.step_idx += 1
+                # Shift 0 -> 30 on action 1 (pixel_delta ~0.118 < 0.15 so no surprise_reflection,
+                # but hist_delta=1.0 gives a high keyframe score at frame 10), then stay near 30.
+                val = 30 if self.step_idx <= 30 else 31
+                return np.full((8, 8, 3), val, dtype=np.uint8), next(self.outcomes)
+
+        # 4 actions * 10 frames = 40 frames total; periodic_reflection at decision 4 (frame 40).
+        # Trailing frames at frame 40 are [16, 28, 40]; keyframe 10 (< 16 - 4) is included too!
+        env = SpikeEnv(["in_progress"] * 40 + ["cleared"])
+        model = FakeModel([
+            decision(["right"], 10),
+            decision(["right"], 10),
+            decision(["right"], 10),
+            decision(["right"], 10),
+            reflection(),
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(model, env, reflect_every=4)
+        self.assertEqual(agent.run(), "cleared")
+        reqs = self.events(agent, "model_request")
+        periodic_req = [r["user_data"] for r in reqs if r["user_data"]["event"] == "periodic_reflection"][0]
+        self.assertEqual(periodic_req["image_frames"], [10, 16, 28, 40])
+
+        # Verify clear_keyframes empties retained keyframes after reflection.
+        obs = Observation()
+        obs.add_frame(0, np.zeros((8, 8, 3), dtype=np.uint8))
+        obs.record_keyframe(10, np.full((8, 8, 3), 30, dtype=np.uint8), ("right",))
+        self.assertEqual(len(obs.keyframes), 1)
+        obs.clear_keyframes()
+        self.assertEqual(obs.keyframes, [])
+
+    def test_adaptive_thinking_triggers_on_stall_recurring_failure_and_falls_back(self):
+        class StaticEnv(FakeEnvironment):
+            def reset(self):
+                self.resets += 1
+                self.position = 40
+                return np.full((8, 8, 3), 100, dtype=np.uint8)
+
+            def step(self, buttons):
+                self.executed.append(buttons)
+                return np.full((8, 8, 3), 100, dtype=np.uint8), next(self.outcomes)
+
+        # Two stalled non-release actions trigger visual_stall on decision 3; empty content triggers fallback.
+        env = StaticEnv(["in_progress", "in_progress", "cleared"])
+        model = FakeModel([
+            decision(["right"], 1),
+            decision(["right"], 1),
+            "",  # Adaptive call runs out of tokens / returns empty -> fallback to fast base extra_body
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(
+            model,
+            env,
+            reflect_every=10,
+            format_retries=1,
+            extra_body={"thinking": {"type": "disabled"}},
+            reflection_extra_body={"thinking": {"type": "enabled"}, "max_tokens": 8192},
+        )
+        self.assertEqual(agent.run(), "cleared")
+        reqs = self.events(agent, "model_request")
+        self.assertIsNone(reqs[0]["adaptive_reason"])
+        self.assertEqual(reqs[2]["adaptive_reason"], "visual_stall")
+        self.assertEqual(reqs[2]["extra_body"], {"thinking": {"type": "enabled"}})
+        self.assertEqual(reqs[2]["max_tokens"], 3072)
+        self.assertIsNone(reqs[3]["adaptive_reason"])
+        self.assertEqual(reqs[3]["extra_body"], {"thinking": {"type": "disabled"}})
+        self.assertEqual(reqs[3]["max_tokens"], 768)
+
+        # Recurring failure zone check + --no-adaptive-thinking flag check.
+        self.assertTrue(parse_args([]).adaptive_thinking)
+        self.assertFalse(parse_args(["--no-adaptive-thinking"]).adaptive_thinking)
+
+        env2 = StaticEnv(["in_progress"] * 3 + ["failed"] + ["in_progress"] * 3 + ["failed"] + ["in_progress"] * 2 + ["cleared"])
+        model2 = FakeModel([
+            decision(["right"], 4), reflection(),
+            decision(["right"], 4), reflection(),
+            decision(["right"], 1),
+            decision(["right"], 1),
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent2 = self.make_agent(
+            model2,
+            env2,
+            reflect_every=10,
+            extra_body={"thinking": {"type": "disabled"}},
+            reflection_extra_body={"thinking": {"type": "enabled"}},
+            adaptive_thinking=True,
+        )
+        self.assertEqual(agent2.run(), "cleared")
+        att3_reqs = [r for r in self.events(agent2, "model_request") if r["user_data"]["attempt"] == 3 and r["user_data"]["event"] == "decision"]
+        self.assertEqual(att3_reqs[0]["adaptive_reason"], "recurring_failure_zone")
+        self.assertEqual(att3_reqs[0]["max_tokens"], 3072)
+
+        # Disabled via adaptive_thinking=False
+        env3 = StaticEnv(["in_progress", "in_progress", "cleared"])
+        model3 = FakeModel([decision(["right"], 1), decision(["right"], 1), decision(["right"], 1), reflection()])
+        agent3 = self.make_agent(
+            model3,
+            env3,
+            reflect_every=10,
+            extra_body={"thinking": {"type": "disabled"}},
+            reflection_extra_body={"thinking": {"type": "enabled"}},
+            adaptive_thinking=False,
+        )
+        self.assertEqual(agent3.run(), "cleared")
+        self.assertTrue(all(r["adaptive_reason"] is None for r in self.events(agent3, "model_request")))
+
+    def test_sustained_action_hold_triggers_adaptive_thinking_and_tracks_held_frames(self):
+        # FakeEnvironment advances pixel value by 1/frame -> 24f step has pixel_delta ~0.094 (no stall, no surprise).
+        env = FakeEnvironment(["in_progress"] * 51 + ["cleared"])
+        model = FakeModel([
+            decision(["right", "a"], 24),
+            decision(["right", "a"], 24),
+            decision(["right"], 3),
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(
+            model,
+            env,
+            reflect_every=10,
+            extra_body={"thinking": {"type": "disabled"}},
+            reflection_extra_body={"thinking": {"type": "enabled"}},
+        )
+        self.assertEqual(agent.run(), "cleared")
+        reqs = self.events(agent, "model_request")
+        self.assertIsNone(reqs[0]["adaptive_reason"])
+        self.assertEqual(reqs[0]["user_data"]["held_frames"], {})
+        self.assertIsNone(reqs[1]["adaptive_reason"])
+        self.assertEqual(reqs[1]["user_data"]["held_frames"], {"right": 24, "a": 24})
+        # After 48 consecutive frames holding 'a', decision 3 triggers sustained_action_hold.
+        self.assertEqual(reqs[2]["user_data"]["held_frames"], {"right": 48, "a": 48})
+        self.assertEqual(reqs[2]["adaptive_reason"], "sustained_action_hold")
+        self.assertEqual(reqs[2]["max_tokens"], 3072)
+        # Releasing 'a' leaves only directional 'right' held (51f), which does NOT trigger sustained_action_hold.
+        self.assertEqual(reqs[3]["user_data"]["held_frames"], {"right": 51})
+        self.assertIsNone(reqs[3]["adaptive_reason"])
+        self.assertEqual(reqs[3]["max_tokens"], 768)
 
 
 if __name__ == "__main__":

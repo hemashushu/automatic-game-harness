@@ -40,6 +40,19 @@ class Evaluation:
     def best_prior_frames(self):
         return max((attempt["frames"] for attempt in self.completed_prior()), default=0)
 
+    def near_recurring_failure_frame(self, current_frame, lookahead=36, trail=12, min_failures=2):
+        failed_frames = [
+            attempt["frames"]
+            for attempt in self.attempts[:-1]
+            if attempt["outcome"] == "failed" and attempt["frames"] > 0
+        ]
+        hits = sum(
+            1
+            for death_frame in failed_frames
+            if (death_frame - lookahead) <= current_frame <= (death_frame + trail)
+        )
+        return hits >= min_failures
+
     def attempt_history(self, limit=5):
         prior = self.completed_prior()
         recent = prior[-limit:]

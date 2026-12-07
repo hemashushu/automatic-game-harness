@@ -4,7 +4,7 @@ from tempfile import NamedTemporaryFile
 
 WORKING_LIMIT = 480
 NOTE_LIMIT = 360
-MAX_NOTES = 8
+MAX_NOTES = 12
 MAX_OPS = 4
 LONG_TERM = ("episodic", "semantic")
 ALL_LAYERS = ("working", "episodic", "semantic")
@@ -138,7 +138,10 @@ class Memory:
                 if nid in remove_set:
                     continue
                 if nid in notes_by_id:
-                    notes_by_id[nid]["text"] = text
+                    note = notes_by_id[nid]
+                    note["text"] = text
+                    notes.remove(note)
+                    notes.append(note)
                 else:
                     upsert_texts.append(text)
 

@@ -110,6 +110,8 @@ def parse_args(argv=None):
                         help="extra JSON object merged into reflection requests (overrides --extra-body keys)")
     parser.add_argument("--reflection-max-tokens", type=positive_int, default=DEFAULT_REFLECTION_MAX_TOKENS,
                         help=f"max_tokens for reflection requests (default: {DEFAULT_REFLECTION_MAX_TOKENS})")
+    parser.add_argument("--adaptive-thinking", action=argparse.BooleanOptionalAction, default=True,
+                        help="temporarily apply --reflection-extra-body on stalled/high-risk decisions (default: enabled)")
     return parser.parse_args(argv)
 
 

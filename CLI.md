@@ -80,6 +80,7 @@ The target endpoint must be an OpenAI-compatible Chat Completions API that accep
 | `--extra-body JSON` | Unset | Extra JSON object merged into every request body (for example, `'{"thinking":{"type":"disabled"}}'`). |
 | `--reflection-extra-body JSON` | Unset | Extra JSON object merged into reflection requests only (overrides `--extra-body` keys). |
 | `--reflection-max-tokens N` | `8192` | `max_tokens` budget for reflection requests (increase if thinking mode truncates output). |
+| `--adaptive-thinking` / `--no-adaptive-thinking` | Enabled | Temporarily apply `--reflection-extra-body` on stalled, post-surprise, or recurring failure-zone decisions (capped at `3072` `max_tokens`). |
 
 Command-line flags (`--base-url`, `--model`) override `LLM_BASE_URL` and `LLM_MODEL`.
 

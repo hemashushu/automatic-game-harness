@@ -53,5 +53,5 @@ When an LLM already recognizes a famous game from pretraining, a tool-free fast 
 ## 6. Phased Implementation Plan
 
 1. **Phase 1 (Completed)**: Stabilize baseline control and JSON resilience (`MAX_HOLD_FRAMES = 24`, native screenshots, `held_buttons`, split prompts, tolerant JSON parsing/clipping, non-fatal reflection fallback).
-2. **Phase 2 (Next)**: Add pure-visual `surprise_reflection` triggers, keyframe sampling across the reflection interval, LRU refresh on memory `update`, and explicit exploration sub-goals.
-3. **Phase 3**: Upgrade `memory.py` into a searchable `knowledge` / `skills` / `episodes` + `goals` store with slow-loop tools (`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, `pin_context`), and validate on an RPG environment.
+2. **Phase 2 (Completed)**: Add pure-visual `surprise_reflection` triggers, keyframe sampling across the reflection interval, LRU refresh on memory `update`, adaptive slow-thinking on stalled/high-risk decisions, and explicit exploration sub-goals (`MAX_NOTES = 12`).
+3. **Phase 3 (Next)**: Upgrade `memory.py` into a searchable `knowledge` / `skills` / `episodes` + `goals` store with slow-loop tools (`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, `pin_context`), and validate on an RPG environment.
