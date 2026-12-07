@@ -10,7 +10,7 @@ In each run, the model sees the game screen, picks controller buttons, sees what
 
 To keep the test fair, the harness acts strictly as the eyes, hands, and notebook for the model:
 
-- **One fixed system prompt ([`system_prompt.txt`](system_prompt.txt))**: Loaded once at startup and never changed during a run. It never mentions Mario, enemies, pipes, or any game-specific rules. It only tells the model its general goal, what the input JSON means, and what JSON format to reply with.
+- **Two fixed system prompts ([`decision_prompt.txt`](decision_prompt.txt) and [`reflection_prompt.txt`](reflection_prompt.txt))**: Loaded once at startup and never changed during a run. Neither mentions Mario, enemies, pipes, or any game-specific rules; they only tell the model its general goal, what the input JSON means, and the dedicated JSON format for decisions vs. reflections.
 - **Basic game state and screenshots**: Each turn, the model receives recent screenshots (two `192×192` images by default: 8 frames ago and the current frame), the attempt number, the current game frame, the status (`in_progress`, `failed`, `cleared`, etc.), its own recent actions, and its saved memory notes.
 - **No hidden shortcuts or game spoilers**: The harness never reads emulator RAM to give hints, never runs look-ahead simulations or save-state branching, never injects scripted combos, and never overrides the model's button choices. The emulator's horizontal `x_pos` is recorded in the logs for evaluation only—it is never shown to the model.
 
@@ -45,7 +45,7 @@ Long-term notes (`episodic` and `semantic`) are updated incrementally with `add`
 
 Every run creates a timestamped folder under `runs/` containing:
 
-- `system_prompt.txt` and its SHA-256 hash
+- `decision_prompt.txt`, `reflection_prompt.txt`, and their SHA-256 hashes
 - `events.jsonl` (every model request, raw HTTP response, latency, action, memory change, and reflection, linked by `call_id`)
 - `frames/` (the exact PNG images sent to the model)
 - `summary.json` (total attempts, clears, clear rate, game frames, furthest horizontal distance, inference count, and average latency)

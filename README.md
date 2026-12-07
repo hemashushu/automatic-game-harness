@@ -34,12 +34,16 @@ uv sync --locked --python 3.13
 
 ## Running the agent
 
-The agent talks to any OpenAI-compatible Chat Completions API that supports multiple image inputs and `json_schema` structured outputs. That can be a local inference server (such as llama.cpp, vLLM, or Unsloth Studio) or a remote API provider.
+The agent works with any OpenAI-compatible Chat Completions API that accepts multiple image inputs and structured JSON (`json_schema` or `json_object`). That can be a local inference server (such as llama.cpp, vLLM, or Unsloth Studio) or a remote API provider. Requests always send `"stream": false`.
 
 > [!IMPORTANT]
-> Turn off your model's thinking/reasoning mode on the API or inference server before running. Leaving thinking enabled makes every game step wait much longer and can interfere with returning clean, compact JSON actions.
+> Turn off the model's thinking/reasoning mode for fast gameplay decisions—either in your server settings or with `--extra-body`. Leaving thinking on during every step adds heavy latency and can break compact JSON output. If you want deeper analysis without slowing down gameplay, you can re-enable thinking only during reflections with `--reflection-extra-body`.
 
-For example, to connect to a local inference API on port `8888`:
+By default, the agent opens a live game window, sends three resized `192×192` screenshots per decision (`t-8`, `t-4`, and `t` — pass `--observation-frames 2` for lower latency), and pauses the game while waiting for a reply. Close the window or press `Ctrl+C` to stop.
+
+### Local API
+
+Connect to a local OpenAI-compatible server on port `8888`:
 
 ```bash
 LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \
@@ -47,9 +51,25 @@ LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \
   --model unsloth/Qwen3.5-9B-GGUF:Q6_K
 ```
 
-By default, this opens a live game window, sends two resized `192×192` screenshots per decision (`t-8` and `t`), and pauses the game while waiting for the model's response. Close the window or press `Ctrl+C` to stop.
+### Remote API (DeepSeek)
 
-If you want to run a controlled experiment without a display window and with fixed limits and a fresh memory file:
+Connect to DeepSeek (`deepseek-flash`) with `json_object` output, thinking disabled on gameplay decisions, and thinking enabled only during reflections:
+
+```bash
+LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 mario_agent.py \
+  --base-url https://api.deepseek.com \
+  --model deepseek-flash \
+  --response-format json_object \
+  --extra-body '{"thinking":{"type":"disabled"}}' \
+  --reflection-extra-body '{"thinking":{"type":"enabled"}}' \
+  --memory-file memory/deepseek-flash.json \
+  --reset-memory \
+  --max-attempts 15
+```
+
+### Headless experiment
+
+Run without a game window using fixed budgets and an isolated memory file:
 
 ```bash
 LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \

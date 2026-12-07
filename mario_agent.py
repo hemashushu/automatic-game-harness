@@ -8,13 +8,14 @@ from pathlib import Path
 import gymnasium as gym
 import requests
 
-from game_harness.agent import Agent
+from game_harness.agent import Agent, DEFAULT_REFLECTION_MAX_TOKENS
 from game_harness.environment import MarioEnvironment
 from game_harness.memory import Memory
 from game_harness.model import ModelClient
 from game_harness.recorder import Recorder
 
-PROMPT_PATH = Path(__file__).with_name("system_prompt.txt")
+DECISION_PROMPT_PATH = Path(__file__).with_name("decision_prompt.txt")
+REFLECTION_PROMPT_PATH = Path(__file__).with_name("reflection_prompt.txt")
 
 
 def positive_int(value):
@@ -61,14 +62,32 @@ def image_size(value):
     return width, height
 
 
-def parse_args():
+RESERVED_BODY_KEYS = frozenset({"model", "messages", "stream", "response_format"})
+
+
+def json_object_arg(value):
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        raise argparse.ArgumentTypeError("must be a JSON object") from None
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("must be a JSON object")
+    disallowed = sorted(RESERVED_BODY_KEYS.intersection(parsed))
+    if disallowed:
+        raise argparse.ArgumentTypeError(
+            f"cannot override reserved field(s): {', '.join(disallowed)}"
+        )
+    return parsed
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run a visual, model-only game learning experiment.")
     parser.add_argument("--env", default="SuperMarioBros-1-1-v0", help="Gymnasium environment ID")
     parser.add_argument("--display", choices=("human", "none"), default="human")
     parser.add_argument("--window-scale", type=positive_int, default=4)
     parser.add_argument("--fps", type=positive_int, default=60, help="target live display FPS (default: 60)")
-    parser.add_argument("--observation-frames", type=int, choices=(1, 2, 3), default=2,
-                        help="images per action decision after the opening frames (default: 2)")
+    parser.add_argument("--observation-frames", type=int, choices=(1, 2, 3), default=3,
+                        help="images per action decision after the opening frames (default: 3)")
     parser.add_argument("--image-size", type=image_size, default=(192, 192),
                         help="model input image WxH or native to keep emulator resolution (default: 192x192)")
     parser.add_argument("--max-decisions", type=positive_int, help="total successful action decisions across attempts")
@@ -83,27 +102,38 @@ def parse_args():
     parser.add_argument("--model", default=os.getenv("LLM_MODEL") or "mario-vlm")
     parser.add_argument("--timeout", type=positive_seconds, default=120)
     parser.add_argument("--temperature", type=temperature, default=0.5)
-    return parser.parse_args()
+    parser.add_argument("--response-format", choices=("json_schema", "json_object", "none"), default="json_schema",
+                        help="Chat Completions response_format mode (default: json_schema)")
+    parser.add_argument("--extra-body", type=json_object_arg, default=None,
+                        help="extra JSON object merged into every request body")
+    parser.add_argument("--reflection-extra-body", type=json_object_arg, default=None,
+                        help="extra JSON object merged into reflection requests (overrides --extra-body keys)")
+    parser.add_argument("--reflection-max-tokens", type=positive_int, default=DEFAULT_REFLECTION_MAX_TOKENS,
+                        help=f"max_tokens for reflection requests (default: {DEFAULT_REFLECTION_MAX_TOKENS})")
+    return parser.parse_args(argv)
 
 
 def main():
     args = parse_args()
     try:
-        prompt = PROMPT_PATH.read_bytes().decode("utf-8")
+        prompts = {
+            "decision": DECISION_PROMPT_PATH.read_bytes().decode("utf-8"),
+            "reflection": REFLECTION_PROMPT_PATH.read_bytes().decode("utf-8"),
+        }
         with (
             closing(ModelClient(args.base_url, args.model, args.timeout, os.getenv("LLM_API_KEY"))) as model,
             closing(MarioEnvironment(args.env, args.display == "human", args.window_scale, args.fps)) as env,
         ):
             memory_path = args.memory_file or Path("memory") / (args.env.replace("/", "_") + ".json")
             memory = Memory(memory_path, reset=args.reset_memory)
-            recorder = Recorder(args.runs_dir, prompt, {
+            recorder = Recorder(args.runs_dir, prompts, {
                 "model": model.name, "endpoint": model.url, "environment": args.env,
                 "memory_file": str(memory.path), "memory_reset": args.reset_memory,
                 "initial_memory": memory.snapshot(), "options": {
                     key: value for key, value in vars(args).items() if not isinstance(value, Path)
                 },
             })
-            agent = Agent(env, model, memory, recorder, prompt, args)
+            agent = Agent(env, model, memory, recorder, prompts, args)
             print(f"{args.env} | {model.name} | {model.url}", flush=True)
             print(f"Audit log: {recorder.path}", flush=True)
             result = "error"

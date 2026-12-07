@@ -18,6 +18,17 @@ LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \
   --model unsloth/Qwen3.5-9B-GGUF:Q6_K
 ```
 
+Connect to DeepSeek (`deepseek-flash`) with `json_object` format, thinking disabled for decisions, and thinking enabled for reflections:
+
+```bash
+LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 mario_agent.py \
+  --base-url https://api.deepseek.com \
+  --model deepseek-flash \
+  --response-format json_object \
+  --extra-body '{"thinking":{"type":"disabled"}}' \
+  --reflection-extra-body '{"thinking":{"type":"enabled"}}'
+```
+
 Run headless with fixed attempt/decision limits and an isolated memory file:
 
 ```bash
@@ -26,10 +37,10 @@ uv run --locked --python 3.13 mario_agent.py \
   --memory-file memory/trial-a.json --reset-memory --runs-dir runs/trial-a
 ```
 
-Send 3 full-resolution screenshots per decision instead of the default 2 resized images:
+Keep full-resolution screenshots instead of the default `192x192` resize, or drop to 2 images per decision for lower latency:
 
 ```bash
-uv run --locked --python 3.13 mario_agent.py --observation-frames 3 --image-size native
+uv run --locked --python 3.13 mario_agent.py --observation-frames 2 --image-size native
 ```
 
 ## Game and display options
@@ -40,7 +51,7 @@ uv run --locked --python 3.13 mario_agent.py --observation-frames 3 --image-size
 | `--display {human,none}` | `human` | Show the live game window (`human`) or run headless without a window (`none`). |
 | `--window-scale N` | `4` | Scale factor for the live window. At `4`, the 256×240 NES screen opens at 1024×960. |
 | `--fps N` | `60` | Target frame rate while executing an action in `human` mode. Simulation pauses during model inference. |
-| `--observation-frames {1,2,3}` | `2` | Max screenshots sent per action decision: `1` (`t`), `2` (`t-8`, `t`), or `3` (`t-8`, `t-4`, `t`). |
+| `--observation-frames {1,2,3}` | `3` | Max screenshots sent per action decision: `1` (`t`), `2` (`t-8`, `t`), or `3` (`t-8`, `t-4`, `t`). |
 | `--image-size {WxH,native}` | `192x192` | Resize screenshots sent to the model to `WxH`, or pass `native` to keep the emulator's original resolution. |
 
 ## Experiment limits
@@ -56,7 +67,7 @@ Reflections and retries also count toward `inference_calls` in `summary.json`. A
 
 ## Model API connection
 
-The target endpoint must be an OpenAI-compatible Chat Completions API that accepts multiple `image_url` inputs and `response_format` with `json_schema`.
+The target endpoint must be an OpenAI-compatible Chat Completions API that accepts multiple `image_url` inputs. Requests always set `"stream": false`.
 
 | Option / Env Var | Default | Description |
 | --- | --- | --- |
@@ -65,6 +76,10 @@ The target endpoint must be an OpenAI-compatible Chat Completions API that accep
 | `LLM_API_KEY` | Unset | Bearer token sent in the `Authorization` header when set. |
 | `--timeout SECONDS` | `120` | HTTP read timeout in seconds (connection timeout is fixed at 5 seconds). |
 | `--temperature NUMBER` | `0.5` | Sampling temperature from `0` to `2`. |
+| `--response-format {json_schema,json_object,none}` | `json_schema` | Structured output mode. Use `json_object` for APIs (like DeepSeek) that do not support `json_schema`. |
+| `--extra-body JSON` | Unset | Extra JSON object merged into every request body (for example, `'{"thinking":{"type":"disabled"}}'`). |
+| `--reflection-extra-body JSON` | Unset | Extra JSON object merged into reflection requests only (overrides `--extra-body` keys). |
+| `--reflection-max-tokens N` | `8192` | `max_tokens` budget for reflection requests (increase if thinking mode truncates output). |
 
 Command-line flags (`--base-url`, `--model`) override `LLM_BASE_URL` and `LLM_MODEL`.
 

@@ -94,11 +94,13 @@ class Memory:
             ops = patch.get(layer)
             if ops is None:
                 continue
-            if not isinstance(ops, dict) or set(ops) != {"add", "update", "remove"}:
-                raise ValueError(f"{layer} patch must have exactly add, update, and remove fields")
-            remove_list = ops["remove"]
-            update_list = ops["update"]
-            add_list = ops["add"]
+            if isinstance(ops, list):
+                ops = {"add": ops}
+            if not isinstance(ops, dict) or not set(ops).issubset({"add", "update", "remove"}):
+                raise ValueError(f"{layer} patch keys must be a subset of add, update, and remove")
+            remove_list = ops.get("remove", [])
+            update_list = ops.get("update", [])
+            add_list = ops.get("add", [])
             if not isinstance(remove_list, list) or len(remove_list) > MAX_OPS:
                 raise ValueError(f"{layer}.remove must be a list of at most {MAX_OPS} note IDs")
             if not isinstance(update_list, list) or len(update_list) > MAX_OPS:
@@ -129,7 +131,14 @@ class Memory:
                 else:
                     upsert_texts.append(text)
 
-            add_texts = [note_text(raw, layer) for raw in add_list]
+            add_texts = []
+            for raw in add_list:
+                if isinstance(raw, dict) and set(raw) in ({"text"}, {"id", "text"}):
+                    add_texts.append(note_text(raw["text"], layer))
+                elif isinstance(raw, str):
+                    add_texts.append(note_text(raw, layer))
+                else:
+                    raise ValueError(f"{layer}.add entries must be strings")
             existing_texts = {note["text"] for note in notes}
             prefix = PREFIXES[layer]
             for text in [*upsert_texts, *add_texts]:

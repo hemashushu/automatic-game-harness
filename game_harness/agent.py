@@ -5,9 +5,13 @@ import requests
 
 from .action import Action, MAX_HOLD_FRAMES
 from .evaluation import Evaluation
-from .memory import ALL_LAYERS, MAX_OPS, NOTE_LIMIT, WORKING_LIMIT
+from .memory import MAX_NOTES, MAX_OPS, NOTE_LIMIT, WORKING_LIMIT
 from .observation import Observation
+from .recorder import normalize_prompts
 from .reflection import ReflectionSchedule
+
+DEFAULT_DECISION_MAX_TOKENS = 768
+DEFAULT_REFLECTION_MAX_TOKENS = 8192
 
 
 def object_schema(properties):
@@ -44,12 +48,12 @@ def require_keys(data, keys):
 
 
 class Agent:
-    def __init__(self, environment, model, memory, recorder, prompt, args):
+    def __init__(self, environment, model, memory, recorder, prompts, args):
         self.env = environment
         self.model = model
         self.memory = memory
         self.recorder = recorder
-        self.prompt = prompt
+        self.prompts = normalize_prompts(prompts)
         self.args = args
         self.evaluation = Evaluation(environment.buttons)
         self.schedule = ReflectionSchedule(args.reflect_every)
@@ -99,13 +103,25 @@ class Agent:
             frame_records.append({"frame": index, "png": self.recorder.image(png)})
             images.append({"type": "image_url", "image_url": {"url": data_url}})
         if reflection:
+            data["max_notes"] = MAX_NOTES
             data["attempt_history"] = self.evaluation.attempt_history()
             data["attempt_actions"] = observation.attempt_actions()
         data["image_frames"] = [record["frame"] for record in frame_records]
-        response_format = {
-            "type": "json_schema",
-            "json_schema": {"name": schema_name, "schema": self.schemas[schema_name], "strict": True},
-        }
+        response_format_mode = getattr(self.args, "response_format", "json_schema")
+        if response_format_mode == "json_schema":
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {"name": schema_name, "schema": self.schemas[schema_name], "strict": True},
+            }
+        elif response_format_mode == "json_object":
+            response_format = {"type": "json_object"}
+        else:
+            response_format = None
+        extra_body = dict(getattr(self.args, "extra_body", None) or {})
+        if reflection:
+            extra_body.update(getattr(self.args, "reflection_extra_body", None) or {})
+        system_prompt = self.prompts[schema_name]
+        reflection_max_tokens = getattr(self.args, "reflection_max_tokens", DEFAULT_REFLECTION_MAX_TOKENS)
         wait_callback = getattr(self.env, "pump_events", self.env.present) if self.env.visible else None
         for _ in range(self.args.format_retries + 1):
             call_id = self.evaluation.calls + 1
@@ -113,16 +129,21 @@ class Agent:
             body = {
                 "model": self.model.name,
                 "messages": [
-                    {"role": "system", "content": self.prompt},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": [{"type": "text", "text": user_text}, *images]},
                 ],
-                "temperature": self.args.temperature, "max_tokens": 1600 if reflection else 768,
-                "response_format": response_format,
+                "stream": False,
+                "temperature": self.args.temperature,
+                "max_tokens": reflection_max_tokens if reflection else DEFAULT_DECISION_MAX_TOKENS,
             }
+            if response_format is not None:
+                body["response_format"] = response_format
+            if extra_body:
+                body.update(extra_body)
             self.recorder.event(
-                "model_request", call_id=call_id, prompt_sha256=self.recorder.prompt_hash,
+                "model_request", call_id=call_id, prompt_sha256=self.recorder.prompt_hashes[schema_name],
                 endpoint=self.model.url, model=self.model.name, user_data=data, user_text=user_text,
-                images=frame_records, response_format=response_format,
+                images=frame_records, response_format=response_format, extra_body=extra_body,
                 temperature=body["temperature"], max_tokens=body["max_tokens"],
             )
             start = perf_counter()
@@ -152,7 +173,6 @@ class Agent:
                     if not isinstance(text, str) or not text.strip() or len(text) > 800:
                         raise ValueError("reflection must be nonblank and at most 800 characters")
                     patch = result["memory"]
-                    require_keys(patch, ALL_LAYERS)
                     self.memory.validate_patch(patch)
                     action = None
                 else:

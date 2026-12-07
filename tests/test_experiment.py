@@ -1,3 +1,4 @@
+import argparse
 import base64
 from hashlib import sha256
 from io import BytesIO
@@ -20,8 +21,13 @@ from game_harness.memory import MAX_NOTES, Memory
 from game_harness.model import ModelClient, Reply
 from game_harness.observation import Observation
 from game_harness.recorder import Recorder
+from mario_agent import json_object_arg, parse_args
 
-PROMPT = Path(__file__).resolve().parents[1].joinpath("system_prompt.txt").read_text()
+ROOT = Path(__file__).resolve().parents[1]
+PROMPTS = {
+    "decision": (ROOT / "decision_prompt.txt").read_text(encoding="utf-8"),
+    "reflection": (ROOT / "reflection_prompt.txt").read_text(encoding="utf-8"),
+}
 
 
 def decision(buttons, frames):
@@ -98,8 +104,8 @@ class HarnessTest(unittest.TestCase):
         args = {"reflect_every": 2, "format_retries": 2, "temperature": 0,
                 "max_attempts": None, "max_decisions": None, "observation_frames": 3}
         args.update(changes)
-        recorder = Recorder(self.temp / "runs", PROMPT, {})
-        agent = Agent(env, model, Memory(self.memory_file), recorder, PROMPT, SimpleNamespace(**args))
+        recorder = Recorder(self.temp / "runs", PROMPTS, {})
+        agent = Agent(env, model, Memory(self.memory_file), recorder, PROMPTS, SimpleNamespace(**args))
         self.addCleanup(recorder.log.close)
         return agent
 
@@ -123,8 +129,14 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(agent.run(), "cleared")
         self.assertEqual(env.resets, 2)
         self.assertEqual(env.executed, [("a", "left"), ("a", "left"), ()])
-        self.assertTrue(all(body["messages"][0]["content"] == PROMPT for body in model.bodies))
+        for kind, text in PROMPTS.items():
+            self.assertEqual((agent.recorder.path / f"{kind}_prompt.txt").read_text(encoding="utf-8"), text)
+        expected_hashes = {kind: sha256(text.encode()).hexdigest() for kind, text in PROMPTS.items()}
+        self.assertEqual(self.events(agent, "run_start")[0]["prompt_sha256"], expected_hashes)
         data = [json.loads(body["messages"][1]["content"][0]["text"]) for body in model.bodies]
+        for body, payload in zip(model.bodies, data, strict=True):
+            kind = "decision" if payload["event"] == "decision" else "reflection"
+            self.assertEqual(body["messages"][0]["content"], PROMPTS[kind])
         self.assertIn("format_error", data[1])
         self.assertEqual(data[2]["event"], "attempt_end_reflection")
         self.assertEqual(data[2]["outcome"], "failed")
@@ -142,7 +154,8 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(responses[action["call_id"]]["status"], "accepted")
             self.assertEqual(responses[action["call_id"]]["parsed"]["buttons"], action["executed"]["buttons"])
         for request, body in zip(self.events(agent, "model_request"), model.bodies, strict=True):
-            self.assertEqual(request["prompt_sha256"], sha256(PROMPT.encode()).hexdigest())
+            kind = "decision" if request["user_data"]["event"] == "decision" else "reflection"
+            self.assertEqual(request["prompt_sha256"], expected_hashes[kind])
             for image, part in zip(request["images"], body["messages"][1]["content"][1:], strict=True):
                 png = (agent.recorder.path / image["png"]).read_bytes()
                 self.assertEqual(Path(image["png"]).stem, sha256(png).hexdigest())
@@ -355,13 +368,13 @@ class HarnessTest(unittest.TestCase):
             {"id": "s4", "text": "Upserted note"},
         ])
         reloaded = Memory(self.memory_file)
-        reloaded.update({"semantic": ops(add=[f"Extra {i}" for i in range(4)])})
-        reloaded.update({"semantic": ops(add=[f"More {i}" for i in range(4)])})
-        reloaded.update({"semantic": ops(add=[f"Cap {i}" for i in range(3)])})
+        for batch_start in range(0, MAX_NOTES + 1, 4):
+            batch_end = min(batch_start + 4, MAX_NOTES + 1)
+            reloaded.update({"semantic": ops(add=[f"Extra {i}" for i in range(batch_start, batch_end)])})
         snap = reloaded.snapshot()["semantic"]
         self.assertEqual(len(snap), MAX_NOTES)
-        self.assertEqual(snap[-1]["id"], "s15")
-        self.assertEqual(snap[0]["id"], "s8")
+        self.assertEqual(snap[-1]["id"], f"s{5 + MAX_NOTES}")
+        self.assertEqual(snap[0]["id"], "s6")
 
         # Notes between 200 and 360 chars are accepted; >360 chars and blank notes trigger format_error retry.
         long_note = "x" * 260
@@ -442,6 +455,8 @@ class HarnessTest(unittest.TestCase):
         for dr in decision_reqs:
             self.assertNotIn("attempt_history", dr)
             self.assertNotIn("attempt_actions", dr)
+            self.assertNotIn("max_notes", dr)
+        self.assertEqual(milestone_req["max_notes"], MAX_NOTES)
         self.assertEqual(milestone_req["attempt_history"], {
             "completed_attempts": 2,
             "best_prior_frames": 5,
@@ -460,6 +475,116 @@ class HarnessTest(unittest.TestCase):
         for buttons, frames in [(["a", "a"], 1), (["unknown"], 1), (["a"], True), (["a"], 61)]:
             with self.subTest(buttons=buttons, frames=frames), self.assertRaises(ValueError):
                 Action.parse(decision(buttons, frames), ("a", "b"))
+
+    def test_non_streaming_response_format_and_extra_body(self):
+        # Verify json_object mode, non-streaming, extra_body, and reflection_extra_body override.
+        model = FakeModel([decision(["right"], 1), reflection()])
+        agent = self.make_agent(
+            model,
+            FakeEnvironment(["cleared"]),
+            response_format="json_object",
+            extra_body={"thinking": {"type": "disabled"}, "seed": 42},
+            reflection_extra_body={"thinking": {"type": "enabled"}},
+        )
+        self.assertEqual(agent.run(), "cleared")
+        self.assertFalse(model.bodies[0]["stream"])
+        self.assertFalse(model.bodies[1]["stream"])
+        self.assertEqual(model.bodies[0]["response_format"], {"type": "json_object"})
+        self.assertEqual(model.bodies[1]["response_format"], {"type": "json_object"})
+        self.assertEqual(model.bodies[0]["thinking"], {"type": "disabled"})
+        self.assertEqual(model.bodies[0]["seed"], 42)
+        self.assertEqual(model.bodies[1]["thinking"], {"type": "enabled"})
+        self.assertEqual(model.bodies[1]["seed"], 42)
+        reqs = self.events(agent, "model_request")
+        self.assertEqual(reqs[0]["extra_body"], {"thinking": {"type": "disabled"}, "seed": 42})
+        self.assertEqual(reqs[1]["extra_body"], {"thinking": {"type": "enabled"}, "seed": 42})
+
+        # Verify response_format="none" omits response_format from body.
+        none_model = FakeModel([decision(["right"], 1), reflection()])
+        none_agent = self.make_agent(none_model, FakeEnvironment(["cleared"]), response_format="none")
+        self.assertEqual(none_agent.run(), "cleared")
+        self.assertNotIn("response_format", none_model.bodies[0])
+        self.assertNotIn("response_format", none_model.bodies[1])
+
+    def test_json_object_arg_validation(self):
+        self.assertEqual(json_object_arg('{"thinking":{"type":"disabled"}}'), {"thinking": {"type": "disabled"}})
+        for bad in ("not-json", "[1, 2]", '{"model":"x"}', '{"stream":true}', '{"response_format":{}}'):
+            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
+                json_object_arg(bad)
+
+    def test_json_object_tolerant_memory_patch(self):
+        env = FakeEnvironment(["failed", "cleared"])
+        model = FakeModel([
+            decision(["right"], 1),
+            {
+                "reflection": "Omitted keys, dict add entries, and list shorthand.",
+                "memory": {
+                    "working": "Try jumping next",
+                    "episodic": {
+                        "add": [
+                            {"id": "e99", "text": "Dict with id"},
+                            {"text": "Dict without id"},
+                        ],
+                    },
+                    "semantic": ["List shorthand note"],
+                },
+            },
+            # Unknown key inside memory still fails and triggers retry.
+            decision(["right"], 1),
+            {
+                "reflection": "Bad memory layer",
+                "memory": {"unknown": {}},
+            },
+            reflection(),
+        ])
+        agent = self.make_agent(model, env, response_format="json_object", format_retries=1)
+        self.assertEqual(agent.run(), "cleared")
+        self.assertEqual([r["status"] for r in self.events(agent, "model_response")], [
+            "accepted", "accepted", "accepted", "invalid", "accepted",
+        ])
+        self.assertEqual(model.bodies[1]["max_tokens"], 8192)
+        snap = Memory(self.memory_file).snapshot()
+        self.assertEqual(snap["episodic"], [
+            {"id": "e1", "text": "Dict with id"},
+            {"id": "e2", "text": "Dict without id"},
+        ])
+        self.assertEqual(snap["semantic"], [{"id": "s1", "text": "List shorthand note"}])
+
+    def test_split_prompts_isolate_schemas_and_validate_mapping(self):
+        self.assertNotIn('"reflection"', PROMPTS["decision"])
+        self.assertNotIn('"add":[]', PROMPTS["decision"])
+        self.assertNotIn("max_notes", PROMPTS["decision"])
+        self.assertNotIn('{"buttons":', PROMPTS["reflection"])
+        self.assertNotIn('"max_hold_frames"', PROMPTS["reflection"])
+        self.assertIn("max_notes", PROMPTS["reflection"])
+        with self.assertRaises(ValueError):
+            Recorder(self.temp / "bad_runs", {"decision": "only"}, {})
+
+    def test_reflection_max_tokens_default_and_cli_override(self):
+        self.assertEqual(parse_args([]).reflection_max_tokens, 8192)
+        self.assertEqual(parse_args(["--reflection-max-tokens", "16384"]).reflection_max_tokens, 16384)
+        with self.assertRaises(SystemExit):
+            parse_args(["--reflection-max-tokens", "0"])
+
+        model = FakeModel([decision(["right"], 1), reflection()])
+        agent = self.make_agent(
+            model,
+            FakeEnvironment(["cleared"]),
+            reflection_max_tokens=16384,
+        )
+        self.assertEqual(agent.run(), "cleared")
+        self.assertEqual(model.bodies[0]["max_tokens"], 768)
+        self.assertEqual(model.bodies[1]["max_tokens"], 16384)
+
+        override_model = FakeModel([decision(["right"], 1), reflection()])
+        override_agent = self.make_agent(
+            override_model,
+            FakeEnvironment(["cleared"]),
+            reflection_max_tokens=16384,
+            reflection_extra_body={"max_tokens": 12000},
+        )
+        self.assertEqual(override_agent.run(), "cleared")
+        self.assertEqual(override_model.bodies[1]["max_tokens"], 12000)
 
 
 if __name__ == "__main__":
