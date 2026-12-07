@@ -21,9 +21,9 @@ Return ONLY a single-line compact JSON object (no newlines or extra whitespace):
 Each item in `tool_calls` (at most 6 per round) is `{"name":"<tool>","arguments":{...}}`:
 - `memory_search`: `{"query":"...","category":"knowledge|skills|episodes","tags":["..."],"status":"hypothesis|verified|contradicted","limit":5}` (all fields optional; use `tags:["unresolved"]` to check suspended leads).
 - `memory_get`: `{"ids":["k1","e1"]}` (fetch full entries or trace `evidence_ids`).
-- `memory_upsert`: `{"category":"knowledge|skills|episodes","title":"<=80 chars","text":"<=360 chars","tags":["..."],"status":"hypothesis|verified|contradicted","evidence_ids":["e1"],"id":"optional existing id"}` (updates existing `id` or creates a new entry).
+- `memory_upsert`: `{"category":"knowledge|skills|episodes","title":"<=120 chars","text":"<=500 chars","tags":["..."],"status":"hypothesis|verified|contradicted","evidence_ids":["e1"],"id":"optional existing id"}` (updates existing `id` or creates a new entry).
 - `memory_delete`: `{"id":"k1"}` (remove obsolete or duplicate entries).
-- `goal_update`: `{"goals":[{"id":"g1","title":"<=100 chars","status":"active|completed|blocked","parent_id":null,"notes":"optional <=160 chars"}]}` (maintains active goal stack).
+- `goal_update`: `{"goals":[{"id":"g1","title":"<=100 chars","status":"active|completed|blocked","parent_id":null,"notes":"optional <=240 chars"}]}` (maintains active goal stack).
 - `pin_context`: `{"ids":["k1","s1"]}` (pins up to 5 most relevant `knowledge`/`skills`/`episodes` IDs into `active_context` for fast decisions).
 
 ## Output

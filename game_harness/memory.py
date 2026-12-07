@@ -8,10 +8,10 @@ from tempfile import NamedTemporaryFile
 
 SCHEMA_VERSION = 3
 WORKING_LIMIT = 480
-TITLE_LIMIT = 80
-NOTE_LIMIT = 360
+TITLE_LIMIT = 120
+NOTE_LIMIT = 500
 GOAL_TITLE_LIMIT = 100
-GOAL_NOTES_LIMIT = 160
+GOAL_NOTES_LIMIT = 240
 SNIPPET_LIMIT = 140
 MAX_ENTRIES_PER_CATEGORY = 200
 MAX_TAGS = 6
@@ -265,6 +265,17 @@ class MemoryStore(ABC):
         if not isinstance(name, str) or name not in MEMORY_TOOL_NAMES:
             raise ValueError(f"unknown memory tool: {name!r}")
         args = call.get("arguments")
+        if args is None:
+            flat_args = {key: value for key, value in call.items() if key not in ("name", "arguments")}
+            if flat_args:
+                args = flat_args
+        elif isinstance(args, str):
+            try:
+                parsed_args = json.loads(args)
+            except json.JSONDecodeError:
+                parsed_args = None
+            if isinstance(parsed_args, dict):
+                args = parsed_args
         if not isinstance(args, dict):
             raise ValueError(f"{name} arguments must be an object")
 

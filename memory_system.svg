@@ -126,21 +126,21 @@
     <rect x="996" y="378" width="302" height="142" rx="12" fill="#ffffff" stroke="#d4b57b" stroke-width="1.7"/>
     <text class="heading" x="1014" y="412">Knowledge</text>
     <text class="file" x="1014" y="435">k* · tags, status, evidence_ids</text>
-    <text class="body" x="1014" y="463">Up to 200 entries (≤ 360 chars)</text>
+    <text class="body" x="1014" y="463">Up to 200 entries (≤ 500 chars)</text>
     <text class="body" x="1014" y="486">World facts, links, &amp; entity rules</text>
   </g>
   <g>
     <rect x="996" y="534" width="302" height="136" rx="12" fill="#ffffff" stroke="#d4b57b" stroke-width="1.7"/>
     <text class="heading" x="1014" y="568">Skills</text>
     <text class="file" x="1014" y="591">s* · tags, status, evidence_ids</text>
-    <text class="body" x="1014" y="619">Up to 200 entries (≤ 360 chars)</text>
+    <text class="body" x="1014" y="619">Up to 200 entries (≤ 500 chars)</text>
     <text class="body" x="1014" y="642">Verified reusable procedures</text>
   </g>
   <g>
     <rect x="996" y="684" width="302" height="140" rx="12" fill="#ffffff" stroke="#d4b57b" stroke-width="1.7"/>
     <text class="heading" x="1014" y="718">Episodes</text>
     <text class="file" x="1014" y="741">e* · compressed event timeline</text>
-    <text class="body" x="1014" y="769">Up to 200 entries (≤ 360 chars)</text>
+    <text class="body" x="1014" y="769">Up to 200 entries (≤ 500 chars)</text>
     <text class="body" x="1014" y="792">Cited by evidence_ids links</text>
   </g>
 

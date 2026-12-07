@@ -21,6 +21,7 @@ DEFAULT_DECISION_MAX_TOKENS = 768
 DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS = 3072
 DEFAULT_REFLECTION_MAX_TOKENS = 8192
 ADAPTIVE_THINKING_COOLDOWN = 3
+VISUAL_STALL_COOLDOWN = 2
 DIRECTIONAL_BUTTONS = frozenset({"up", "down", "left", "right"})
 SUSTAINED_ACTION_HOLD_FRAMES = 48
 MAX_REFLECTION_TOOL_ROUNDS = 3
@@ -145,7 +146,10 @@ class Agent:
             return None
         if self._post_surprise_decision:
             return "post_surprise"
-        if observation.consecutive_stalls >= 2:
+        if (
+            observation.consecutive_stalls >= 2
+            and (self.decisions - self._last_adaptive_decision) >= VISUAL_STALL_COOLDOWN
+        ):
             return "visual_stall"
         if (
             (self.decisions - self._last_adaptive_decision) >= ADAPTIVE_THINKING_COOLDOWN
@@ -393,11 +397,9 @@ class Agent:
                     if mutated or parsed_result["working"] is not None:
                         data["memory"] = self.memory.slow_context()
                     break
-                if active_adaptive_reason is not None:
+                if adaptive_reason is not None:
                     self._last_adaptive_decision = self.decisions + 1
-                    self._post_surprise_decision = False
-                else:
-                    self._post_surprise_decision = False
+                self._post_surprise_decision = False
                 self._last_consult_meta = {
                     "thinking": thinking_label,
                     "latency_ms": latency,

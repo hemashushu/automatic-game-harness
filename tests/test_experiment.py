@@ -409,9 +409,9 @@ class HarnessTest(unittest.TestCase):
         pin_res = memory.pin_context(["k2", "e1", "nope"])
         self.assertEqual(pin_res, {"pinned_ids": ["k2", "e1"], "ignored": ["nope"]})
 
-        # Overlong notes are clipped to 360 chars and accepted; blank notes still trigger format_error retry.
+        # Overlong notes are clipped to 500 chars and accepted; blank notes still trigger format_error retry.
         long_note = "x" * 260
-        clipped_source = "y" * 361
+        clipped_source = "y" * 510
         env = FakeEnvironment(["in_progress", "cleared"])
         model = FakeModel([
             decision(["right"], 1),
@@ -426,7 +426,7 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in responses], ["accepted", "accepted", "accepted", "invalid", "accepted"])
         self.assertEqual(
             [n["text"] for n in Memory(self.memory_file).snapshot()["skills"]],
-            ["y" * 360, long_note],
+            ["y" * 500, long_note],
         )
 
     def test_attempt_actions_merges_and_bounds_long_traces(self):
@@ -641,7 +641,7 @@ class HarnessTest(unittest.TestCase):
             "reflection": "R" * 850,
             "working": "W" * 500,
             "tool_calls": [
-                tool_call("memory_upsert", category="episodes", title="T" * 100, text="E" * 370),
+                tool_call("memory_upsert", category="episodes", title="T" * 150, text="E" * 550),
                 *[
                     tool_call("memory_upsert", category="knowledge", title=f"K{i}", text=f"S{i}")
                     for i in range(MAX_TOOL_CALLS_PER_ROUND + 1)
@@ -657,8 +657,8 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(len(ref["text"]), 800)
         snap = agent.memory.snapshot()
         self.assertEqual(len(snap["working"]), 480)
-        self.assertEqual(len(snap["episodes"][0]["title"]), 80)
-        self.assertEqual(len(snap["episodes"][0]["text"]), 360)
+        self.assertEqual(len(snap["episodes"][0]["title"]), 120)
+        self.assertEqual(len(snap["episodes"][0]["text"]), 500)
         # MAX_TOOL_CALLS_PER_ROUND is 6: 1 episode + 5 knowledge calls kept.
         self.assertEqual([n["text"] for n in snap["knowledge"]], [f"S{i}" for i in range(5)])
 
@@ -1076,6 +1076,81 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("#0002 call=4 right 1/1 frames | total=2 | cleared | thinking=on (adaptive:post_surprise) |", out)
         self.assertIn("[reflection] triggered: attempt_end_reflection (frame=2, outcome=cleared, thinking=on)", out)
         self.assertIn("[reflection] attempt_end_reflection recorded (call=5, rounds=1, thinking=on,", out)
+
+    def test_flat_and_stringified_tool_call_arguments_and_stall_cooldown(self):
+        mem = Memory(self.memory_file)
+        with self.assertRaises(ValueError):
+            mem.validate_tool_call({"name": "memory_upsert", "arguments": [1, 2]})
+        with self.assertRaises(ValueError):
+            mem.validate_tool_call({"name": "memory_upsert"})
+
+        class StaticEnv(FakeEnvironment):
+            def reset(self):
+                self.resets += 1
+                self.position = 100
+                return np.full((8, 8, 3), 100, dtype=np.uint8)
+
+            def step(self, buttons):
+                self.executed.append(buttons)
+                return np.full((8, 8, 3), 100, dtype=np.uint8), next(self.outcomes)
+
+        # Consecutive stalled actions:
+        # d1 (dec=0, fast), d2 (dec=1, fast, consecutive_stalls reaches 2),
+        # d3 (dec=2, visual_stall -> adaptive fallback sets _last_adaptive_decision = 3),
+        # d4 (dec=3, 3-3=0 < 2 -> fast),
+        # d5 (dec=4, 4-3=1 < 2 -> fast),
+        # d6 (dec=5, 5-3=2 >= VISUAL_STALL_COOLDOWN -> adaptive visual_stall again!).
+        env = StaticEnv(["in_progress", "in_progress", "in_progress", "in_progress", "in_progress", "cleared"])
+        flat_upsert = {
+            "name": "memory_upsert",
+            "category": "episodes",
+            "title": "Flat tool episode",
+            "text": "Model emitted arguments directly on tool call object",
+        }
+        flat_goal = {
+            "name": "goal_update",
+            "goals": [{"id": "g1", "title": "Goal", "status": "active", "notes": "N" * 300}],
+        }
+        string_pin = {
+            "name": "pin_context",
+            "arguments": json.dumps({"ids": ["e1"]}),
+        }
+        model = FakeModel([
+            decision(["right"], 1),
+            decision(["right"], 1),
+            "",  # d3 adaptive fails empty -> fallback to fast decision
+            decision(["right"], 1),
+            decision(["right"], 1),  # d4 within stall cooldown -> fast
+            decision(["right"], 1),  # d5 within stall cooldown -> fast
+            decision(["right"], 1),  # d6 cooldown elapsed -> visual_stall
+            reflection(text="Saved flat and stringified tool calls", tool_calls=[flat_upsert, flat_goal, string_pin]),
+        ])
+        agent = self.make_agent(
+            model,
+            env,
+            reflect_every=10,
+            format_retries=1,
+            extra_body={"thinking": {"type": "disabled"}},
+            reflection_extra_body={"thinking": {"type": "enabled"}},
+            adaptive_thinking=True,
+        )
+        self.assertEqual(agent.run(), "cleared")
+
+        resps = self.events(agent, "model_response")
+        # Only d3 empty fallback is invalid; the reflection with flat & stringified tool calls succeeded in 1 shot.
+        self.assertEqual(
+            [r["status"] for r in resps],
+            ["accepted", "accepted", "invalid", "accepted", "accepted", "accepted", "accepted", "accepted"],
+        )
+
+        reqs = self.events(agent, "model_request")
+        decision_adaptive = [r["adaptive_reason"] for r in reqs if r["user_data"]["event"] == "decision"]
+        self.assertEqual(decision_adaptive, [None, None, "visual_stall", None, None, None, "visual_stall"])
+
+        snap = agent.memory.snapshot()
+        self.assertEqual(snap["episodes"][0]["title"], "Flat tool episode")
+        self.assertEqual(len(snap["goals"][0]["notes"]), 240)
+        self.assertEqual(snap["pinned_ids"], ["e1"])
 
 
 if __name__ == "__main__":
