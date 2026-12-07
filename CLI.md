@@ -37,10 +37,10 @@ uv run --locked --python 3.13 mario_agent.py \
   --memory-file memory/trial-a.json --reset-memory --runs-dir runs/trial-a
 ```
 
-Keep full-resolution screenshots instead of the default `192x192` resize, or drop to 2 images per decision for lower latency:
+Resize screenshots to `192x192` or drop to 2 images per decision for lower latency:
 
 ```bash
-uv run --locked --python 3.13 mario_agent.py --observation-frames 2 --image-size native
+uv run --locked --python 3.13 mario_agent.py --observation-frames 2 --image-size 192x192
 ```
 
 ## Game and display options
@@ -52,7 +52,7 @@ uv run --locked --python 3.13 mario_agent.py --observation-frames 2 --image-size
 | `--window-scale N` | `4` | Scale factor for the live window. At `4`, the 256×240 NES screen opens at 1024×960. |
 | `--fps N` | `60` | Target frame rate while executing an action in `human` mode. Simulation pauses during model inference. |
 | `--observation-frames {1,2,3}` | `3` | Max screenshots sent per action decision: `1` (`t`), `2` (`t-8`, `t`), or `3` (`t-8`, `t-4`, `t`). |
-| `--image-size {WxH,native}` | `192x192` | Resize screenshots sent to the model to `WxH`, or pass `native` to keep the emulator's original resolution. |
+| `--image-size {WxH,native}` | `native` | Keep the emulator's original resolution (`native`), or resize screenshots sent to the model to `WxH` (for example, `192x192`). |
 
 ## Experiment limits
 
@@ -63,7 +63,7 @@ uv run --locked --python 3.13 mario_agent.py --observation-frames 2 --image-size
 | `--reflect-every N` | `20` | Trigger a `periodic_reflection` every `N` accepted actions within an attempt. |
 | `--format-retries N` | `2` | Retry up to `N` extra times when the model returns invalid JSON or illegal values. |
 
-Reflections and retries also count toward `inference_calls` in `summary.json`. A run ends when the game is cleared, `--max-attempts` or `--max-decisions` is reached, retries run out, the API fails, or you press `Ctrl+C` / close the window.
+Reflections and retries also count toward `inference_calls` in `summary.json`. A run ends when the game is cleared, `--max-attempts` or `--max-decisions` is reached, decision retries run out, the API fails, or you press `Ctrl+C` / close the window (if reflection format retries run out, that reflection is skipped and the run continues).
 
 ## Model API connection
 

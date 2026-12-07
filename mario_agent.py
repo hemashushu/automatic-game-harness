@@ -88,8 +88,8 @@ def parse_args(argv=None):
     parser.add_argument("--fps", type=positive_int, default=60, help="target live display FPS (default: 60)")
     parser.add_argument("--observation-frames", type=int, choices=(1, 2, 3), default=3,
                         help="images per action decision after the opening frames (default: 3)")
-    parser.add_argument("--image-size", type=image_size, default=(192, 192),
-                        help="model input image WxH or native to keep emulator resolution (default: 192x192)")
+    parser.add_argument("--image-size", type=image_size, default=None,
+                        help="model input image WxH or native to keep emulator resolution (default: native)")
     parser.add_argument("--max-decisions", type=positive_int, help="total successful action decisions across attempts")
     parser.add_argument("--max-attempts", type=positive_int, help="stop after this many attempts")
     parser.add_argument("--reflect-every", type=positive_int, default=20,

@@ -11,7 +11,8 @@
 <p align="center">
   <a href="#setup">Quick Start</a> ·
   <a href="DESIGN.md">Experiment Design</a> ·
-  <a href="CLI.md">CLI Reference</a>
+  <a href="CLI.md">CLI Reference</a> ·
+  <a href="ROADMAP.md">Roadmap</a>
 </p>
 
 This is an experimental harness that tests whether a vision-language model can figure out how to play a video game on its own. Running on an NES emulator (starting with Super Mario Bros. 1-1), the model sees screenshots, chooses controller buttons and hold durations, reflects on what happened, and builds up written memory notes across attempts—all without weight updates or game-specific hints.
@@ -39,7 +40,7 @@ The agent works with any OpenAI-compatible Chat Completions API that accepts mul
 > [!IMPORTANT]
 > Turn off the model's thinking/reasoning mode for fast gameplay decisions—either in your server settings or with `--extra-body`. Leaving thinking on during every step adds heavy latency and can break compact JSON output. If you want deeper analysis without slowing down gameplay, you can re-enable thinking only during reflections with `--reflection-extra-body`.
 
-By default, the agent opens a live game window, sends three resized `192×192` screenshots per decision (`t-8`, `t-4`, and `t` — pass `--observation-frames 2` for lower latency), and pauses the game while waiting for a reply. Close the window or press `Ctrl+C` to stop.
+By default, the agent opens a live game window, sends three native-resolution screenshots per decision (`t-8`, `t-4`, and `t` — pass `--observation-frames 2` or `--image-size 192x192` for lower latency), and pauses the game while waiting for a reply. Close the window or press `Ctrl+C` to stop.
 
 ### Local API
 

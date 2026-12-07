@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-MAX_HOLD_FRAMES = 60
+MAX_HOLD_FRAMES = 24
 
 
 @dataclass(frozen=True)

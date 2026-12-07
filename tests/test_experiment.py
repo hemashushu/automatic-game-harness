@@ -59,6 +59,8 @@ class FakeModel:
         result = next(self.replies)
         if isinstance(result, Exception):
             raise result
+        if isinstance(result, str):
+            return Reply(result)
         return Reply(json.dumps(result))
 
 
@@ -188,14 +190,14 @@ class HarnessTest(unittest.TestCase):
         self.assertIsNone(agent.evaluation.summary()["clear_rate"])
 
     def test_two_images_for_decisions_keep_three_for_reflection(self):
-        model = FakeModel([decision([], 30), decision(["right"], 1), reflection()])
-        agent = self.make_agent(model, FakeEnvironment(["in_progress"] * 31),
+        model = FakeModel([decision([], 24), decision(["right"], 1), reflection()])
+        agent = self.make_agent(model, FakeEnvironment(["in_progress"] * 25),
                                 max_decisions=2, observation_frames=2)
         self.assertEqual(agent.run(), "budget_exhausted")
         requests = self.events(agent, "model_request")
         self.assertEqual([r["user_data"]["image_frames"] for r in requests],
-                         [[0], [22, 30], [7, 19, 31]])
-        self.assertEqual(requests[1]["user_data"]["recent_actions"], [[0, [], 30, 30, "in_progress"]])
+                         [[0], [16, 24], [1, 13, 25]])
+        self.assertEqual(requests[1]["user_data"]["recent_actions"], [[0, [], 24, 24, "in_progress"]])
         self.assertEqual(requests[1]["user_text"], model.bodies[1]["messages"][1]["content"][0]["text"])
 
     def test_disconnect_stops_game_and_logs_error(self):
@@ -210,7 +212,7 @@ class HarnessTest(unittest.TestCase):
 
     def test_no_fallback_after_repeated_invalid_responses(self):
         env = FakeEnvironment([])
-        agent = self.make_agent(FakeModel([decision(["a"], 0), decision(["a"], 61)]),
+        agent = self.make_agent(FakeModel([decision(["a"], 0), decision(["a"], 25)]),
                                 env, format_retries=1)
         with self.assertRaisesRegex(RuntimeError, "invalid decision"):
             agent.run()
@@ -223,7 +225,7 @@ class HarnessTest(unittest.TestCase):
                 self.bodies.append(body)
                 data = json.loads(body["messages"][1]["content"][0]["text"])
                 if data["event"] == "decision":
-                    result = decision(["right"], 60)
+                    result = decision(["right"], 24)
                 else:
                     result = reflection(episodic=ops(add=["The attempt ended"]))
                 return Reply(json.dumps(result))
@@ -278,7 +280,7 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(
             list(first_user.keys()),
             ["available_buttons", "max_hold_frames", "memory", "attempt",
-             "recent_actions", "event", "outcome", "frame", "image_frames"],
+             "recent_actions", "event", "outcome", "frame", "held_buttons", "image_frames"],
         )
         self.assertEqual(list(first_user["memory"].keys()), ["semantic", "episodic", "working"])
 
@@ -376,21 +378,26 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(snap[-1]["id"], f"s{5 + MAX_NOTES}")
         self.assertEqual(snap[0]["id"], "s6")
 
-        # Notes between 200 and 360 chars are accepted; >360 chars and blank notes trigger format_error retry.
+        # Overlong notes are clipped to 360 chars and accepted; blank notes still trigger format_error retry.
         long_note = "x" * 260
-        too_long_note = "y" * 361
+        clipped_source = "y" * 361
         env = FakeEnvironment(["cleared"])
         model = FakeModel([
             decision(["right"], 1),
-            reflection(semantic=ops(add=[too_long_note])),
+            reflection(semantic=ops(add=[clipped_source])),
+            decision(["right"], 1),
             reflection(semantic=ops(add=["   "])),
             reflection(semantic=ops(add=[long_note])),
         ])
-        agent = self.make_agent(model, env, format_retries=2)
+        agent = self.make_agent(model, env, reflect_every=1, format_retries=1)
+        env.outcomes = iter(["in_progress", "cleared"])
         self.assertEqual(agent.run(), "cleared")
         responses = self.events(agent, "model_response")
-        self.assertEqual([r["status"] for r in responses], ["accepted", "invalid", "invalid", "accepted"])
-        self.assertEqual(Memory(self.memory_file).snapshot()["semantic"][-1]["text"], long_note)
+        self.assertEqual([r["status"] for r in responses], ["accepted", "accepted", "accepted", "invalid", "accepted"])
+        self.assertEqual(
+            [n["text"] for n in Memory(self.memory_file).snapshot()["semantic"][-2:]],
+            ["y" * 360, long_note],
+        )
 
     def test_attempt_actions_merges_and_bounds_long_traces(self):
         obs = Observation()
@@ -434,7 +441,9 @@ class HarnessTest(unittest.TestCase):
         model = FakeModel([
             decision(["right"], 5), reflection(),
             decision(["right"], 5), reflection(),
-            decision(["right"], 60),
+            decision(["right"], 20),
+            decision(["right"], 20),
+            decision(["right"], 20),
             decision(["right", "a"], 10),
             reflection(episodic=ops(add=["right+a cleared gap"])),
             decision(["right"], 6),
@@ -461,7 +470,7 @@ class HarnessTest(unittest.TestCase):
             "completed_attempts": 2,
             "best_prior_frames": 5,
             "recent": [[1, 5, 1, "failed"], [2, 5, 1, "failed"]],
-            "button_counts": {"left": 0, "right": 4, "a": 1},
+            "button_counts": {"left": 0, "right": 6, "a": 1},
         })
         self.assertEqual(milestone_req["attempt_actions"], [
             [0, ["right"], 60, "in_progress"],
@@ -471,8 +480,8 @@ class HarnessTest(unittest.TestCase):
             self.assertNotIn(banned, json.dumps(milestone_req))
 
     def test_action_interface_bounds(self):
-        self.assertEqual(Action.parse(decision([], 60), ("a", "b")).frames, 60)
-        for buttons, frames in [(["a", "a"], 1), (["unknown"], 1), (["a"], True), (["a"], 61)]:
+        self.assertEqual(Action.parse(decision([], 24), ("a", "b")).frames, 24)
+        for buttons, frames in [(["a", "a"], 1), (["unknown"], 1), (["a"], True), (["a"], 25)]:
             with self.subTest(buttons=buttons, frames=frames), self.assertRaises(ValueError):
                 Action.parse(decision(buttons, frames), ("a", "b"))
 
@@ -585,6 +594,73 @@ class HarnessTest(unittest.TestCase):
         )
         self.assertEqual(override_agent.run(), "cleared")
         self.assertEqual(override_model.bodies[1]["max_tokens"], 12000)
+
+    def test_tolerant_json_extraction_and_length_clipping(self):
+        fenced_decision = '```json\n{"buttons":["right"],"frames":1}\n```'
+        extra_brace_reflection = json.dumps({
+            "reflection": "R" * 850,
+            "memory": {
+                "working": "W" * 500,
+                "episodic": {"add": ["E" * 370], "update": [], "remove": []},
+                "semantic": {"add": [f"S{i}" for i in range(5)], "update": [], "remove": []},
+            },
+        }) + "}"
+        agent = self.make_agent(
+            FakeModel([fenced_decision, extra_brace_reflection]),
+            FakeEnvironment(["cleared"]),
+        )
+        self.assertEqual(agent.run(), "cleared")
+        ref = self.events(agent, "reflection")[0]
+        self.assertEqual(len(ref["text"]), 800)
+        snap = agent.memory.snapshot()
+        self.assertEqual(len(snap["working"]), 480)
+        self.assertEqual(len(snap["episodic"][0]["text"]), 360)
+        self.assertEqual([n["text"] for n in snap["semantic"]], ["S0", "S1", "S2", "S3"])
+
+    def test_reflection_failure_skips_without_crashing(self):
+        Memory(self.memory_file).update({"semantic": ops(add=["Keep rule"])})
+        model = FakeModel([
+            decision(["right"], 1),
+            "not json",
+            {"reflection": "   ", "memory": {"working": None, "episodic": ops(), "semantic": ops()}},
+            decision(["right"], 1),
+            reflection(episodic=ops(add=["Finished cleanly"])),
+        ])
+        agent = self.make_agent(
+            model,
+            FakeEnvironment(["in_progress", "cleared"]),
+            reflect_every=1,
+            format_retries=1,
+        )
+        self.assertEqual(agent.run(), "cleared")
+        skipped = self.events(agent, "reflection_skipped")
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["phase"], "periodic_reflection")
+        snap = Memory(self.memory_file).snapshot()
+        self.assertEqual([n["text"] for n in snap["semantic"]], ["Keep rule"])
+        self.assertEqual([n["text"] for n in snap["episodic"]], ["Finished cleanly"])
+
+    def test_default_image_size_is_native_and_held_buttons_tracks_previous_action(self):
+        self.assertIsNone(parse_args([]).image_size)
+        self.assertEqual(parse_args(["--image-size", "192x192"]).image_size, (192, 192))
+
+        model = FakeModel([
+            decision(["right", "a"], 2),
+            decision([], 1),
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(
+            model,
+            FakeEnvironment(["in_progress", "in_progress", "in_progress", "cleared"]),
+            reflect_every=10,
+        )
+        self.assertEqual(agent.run(), "cleared")
+        reqs = [r["user_data"] for r in self.events(agent, "model_request")]
+        self.assertEqual(reqs[0]["held_buttons"], [])
+        self.assertEqual(reqs[1]["held_buttons"], ["right", "a"])
+        self.assertEqual(reqs[2]["held_buttons"], [])
+        self.assertNotIn("held_buttons", reqs[3])
 
 
 if __name__ == "__main__":

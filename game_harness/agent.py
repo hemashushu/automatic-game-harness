@@ -5,13 +5,35 @@ import requests
 
 from .action import Action, MAX_HOLD_FRAMES
 from .evaluation import Evaluation
-from .memory import MAX_NOTES, MAX_OPS, NOTE_LIMIT, WORKING_LIMIT
+from .memory import MAX_NOTES, MAX_OPS, NOTE_LIMIT, WORKING_LIMIT, clip_text
 from .observation import Observation
 from .recorder import normalize_prompts
 from .reflection import ReflectionSchedule
 
 DEFAULT_DECISION_MAX_TOKENS = 768
 DEFAULT_REFLECTION_MAX_TOKENS = 8192
+REFLECTION_LIMIT = 800
+
+
+def parse_json_object(text):
+    if not isinstance(text, str):
+        raise ValueError("expected a text response containing a JSON object")
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("expected a text response containing a JSON object")
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        start = stripped.find("{")
+        if start == -1:
+            raise ValueError("expected a JSON object") from None
+        try:
+            parsed, _ = json.JSONDecoder().raw_decode(stripped, start)
+        except json.JSONDecodeError as exc:
+            raise ValueError(str(exc)) from None
+    if not isinstance(parsed, dict):
+        raise ValueError("expected a JSON object")
+    return parsed
 
 
 def object_schema(properties):
@@ -65,7 +87,7 @@ class Agent:
                 "frames": {"type": "integer", "minimum": 1, "maximum": MAX_HOLD_FRAMES},
             }),
             "reflection": object_schema({
-                "reflection": {"type": "string", "minLength": 1, "maxLength": 800},
+                "reflection": {"type": "string", "minLength": 1, "maxLength": REFLECTION_LIMIT},
                 "memory": object_schema({
                     "working": {"anyOf": [{"type": "string", "maxLength": WORKING_LIMIT}, {"type": "null"}]},
                     "episodic": note_ops_schema(),
@@ -106,6 +128,8 @@ class Agent:
             data["max_notes"] = MAX_NOTES
             data["attempt_history"] = self.evaluation.attempt_history()
             data["attempt_actions"] = observation.attempt_actions()
+        else:
+            data["held_buttons"] = observation.held_buttons()
         data["image_frames"] = [record["frame"] for record in frame_records]
         response_format_mode = getattr(self.args, "response_format", "json_schema")
         if response_format_mode == "json_schema":
@@ -123,6 +147,7 @@ class Agent:
         system_prompt = self.prompts[schema_name]
         reflection_max_tokens = getattr(self.args, "reflection_max_tokens", DEFAULT_REFLECTION_MAX_TOKENS)
         wait_callback = getattr(self.env, "pump_events", self.env.present) if self.env.visible else None
+        last_error = None
         for _ in range(self.args.format_retries + 1):
             call_id = self.evaluation.calls + 1
             user_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -164,14 +189,13 @@ class Agent:
                 raise RuntimeError(reply.error)
 
             try:
-                if reply.content is None:
-                    raise ValueError("expected a text response containing a JSON object")
-                result = json.loads(reply.content)
+                result = parse_json_object(reply.content)
                 require_keys(result, self.schemas[schema_name]["required"])
                 if reflection:
                     text = result["reflection"]
-                    if not isinstance(text, str) or not text.strip() or len(text) > 800:
-                        raise ValueError("reflection must be nonblank and at most 800 characters")
+                    if not isinstance(text, str) or not text.strip():
+                        raise ValueError("reflection must be a nonblank string")
+                    result["reflection"] = clip_text(text.strip(), REFLECTION_LIMIT)
                     patch = result["memory"]
                     self.memory.validate_patch(patch)
                     action = None
@@ -179,9 +203,10 @@ class Agent:
                     action = Action.parse(result, self.env.buttons)
                     patch = None
             except ValueError as exc:
+                last_error = str(exc)
                 self.recorder.event("model_response", call_id=call_id, status="invalid", latency_ms=latency,
-                                    raw_response=reply.content, raw_http=reply.raw_http, error=str(exc))
-                data["format_error"] = str(exc)
+                                    raw_response=reply.content, raw_http=reply.raw_http, error=last_error)
+                data["format_error"] = last_error
                 continue
 
             self.recorder.event("model_response", call_id=call_id, status="accepted", latency_ms=latency,
@@ -193,6 +218,9 @@ class Agent:
                 self.recorder.event("reflection", call_id=call_id, phase=event, outcome=outcome,
                                     text=result["reflection"])
             return call_id, action
+        if reflection:
+            self.recorder.event("reflection_skipped", phase=event, outcome=outcome, error=last_error)
+            return None, None
         raise RuntimeError(f"Model returned invalid {schema_name} output after all format retries.")
 
     def run(self):
@@ -250,7 +278,10 @@ class Agent:
                 )
                 if event:
                     reflection_id, _ = self.consult(event, observation, outcome)
-                    print(f"  {event} recorded (call {reflection_id})", flush=True)
+                    if reflection_id is not None:
+                        print(f"  {event} recorded (call {reflection_id})", flush=True)
+                    else:
+                        print(f"  {event} skipped after invalid outputs", flush=True)
                 if outcome != "in_progress":
                     break
 

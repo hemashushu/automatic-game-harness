@@ -11,15 +11,15 @@ In each run, the model sees the game screen, picks controller buttons, sees what
 To keep the test fair, the harness acts strictly as the eyes, hands, and notebook for the model:
 
 - **Two fixed system prompts ([`decision_prompt.txt`](decision_prompt.txt) and [`reflection_prompt.txt`](reflection_prompt.txt))**: Loaded once at startup and never changed during a run. Neither mentions Mario, enemies, pipes, or any game-specific rules; they only tell the model its general goal, what the input JSON means, and the dedicated JSON format for decisions vs. reflections.
-- **Basic game state and screenshots**: Each turn, the model receives recent screenshots (two `192×192` images by default: 8 frames ago and the current frame), the attempt number, the current game frame, the status (`in_progress`, `failed`, `cleared`, etc.), its own recent actions, and its saved memory notes.
+- **Basic game state and screenshots**: Each turn, the model receives recent screenshots (three native-resolution `256×240` images by default: 8 frames ago, 4 frames ago, and the current frame), the attempt number, the current game frame, the status (`in_progress`, `failed`, `cleared`, etc.), `held_buttons` still pressed from the prior action, its own recent actions, and its saved memory notes.
 - **No hidden shortcuts or game spoilers**: The harness never reads emulator RAM to give hints, never runs look-ahead simulations or save-state branching, never injects scripted combos, and never overrides the model's button choices. The emulator's horizontal `x_pos` is recorded in the logs for evaluation only—it is never shown to the model.
 
 ## How a game step works
 
-1. The game pauses while the model looks at the current state and returns a compact JSON action: which buttons to press (`buttons`) and how many game frames to hold them (`frames`, from 1 to 60). Returning `[]` releases all buttons.
+1. The game pauses while the model looks at the current state and returns a compact JSON action: which buttons to press (`buttons`) and how many game frames to hold them (`frames`, from 1 to 24). Returning `[]` releases all buttons.
 2. Keeping the same button listed across consecutive actions holds that button down continuously without releasing it.
 3. The harness runs the emulator one frame at a time for that duration (stopping early if the attempt ends), records the actual frames executed, and pauses again for the next decision.
-4. If the model returns invalid JSON or an illegal button combination, the harness sends the error message back and allows a small number of retries (`--format-retries`). If retries run out or the API server fails, the run stops.
+4. If the model returns invalid JSON or an illegal button combination, the harness sends the error message back and allows a small number of retries (`--format-retries`). If decision retries run out or the API server fails, the run stops; if reflection format retries run out, that reflection is skipped so gameplay continues.
 
 ## Reflection and memory
 

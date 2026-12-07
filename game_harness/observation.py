@@ -37,6 +37,11 @@ class Observation:
             for entry in self.actions
         ]
 
+    def held_buttons(self):
+        if not self.all_actions:
+            return []
+        return list(self.all_actions[-1]["executed"]["buttons"])
+
     def attempt_actions(self, max_entries=40):
         merged = []
         for entry in self.all_actions:
@@ -66,7 +71,7 @@ class Observation:
         if self.image_size is not None:
             width, height = self.image_size
             if img.width > width or img.height > height:
-                img = img.resize((width, height), Image.Resampling.BILINEAR)
+                img = img.resize((width, height), Image.Resampling.NEAREST)
         with BytesIO() as png:
             img.save(png, format="PNG", compress_level=1)
             png_bytes = png.getvalue()

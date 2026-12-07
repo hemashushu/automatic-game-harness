@@ -11,19 +11,27 @@ ALL_LAYERS = ("working", "episodic", "semantic")
 PREFIXES = {"episodic": "e", "semantic": "s"}
 
 
+def clip_text(text, limit):
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip()
+
+
 def working_value(value):
-    if value is not None and (not isinstance(value, str) or len(value) > WORKING_LIMIT):
-        raise ValueError(f"working must be null or a string of at most {WORKING_LIMIT} characters")
-    return value
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("working must be null or a string")
+    return clip_text(value, WORKING_LIMIT)
 
 
 def note_text(value, layer):
     if not isinstance(value, str):
         raise ValueError(f"{layer} note text must be a string")
     text = value.strip()
-    if not text or len(text) > NOTE_LIMIT:
-        raise ValueError(f"{layer} note text must be nonblank and at most {NOTE_LIMIT} characters")
-    return text
+    if not text:
+        raise ValueError(f"{layer} note text must be nonblank")
+    return clip_text(text, NOTE_LIMIT)
 
 
 def atomic_json(path, data):
@@ -101,12 +109,15 @@ class Memory:
             remove_list = ops.get("remove", [])
             update_list = ops.get("update", [])
             add_list = ops.get("add", [])
-            if not isinstance(remove_list, list) or len(remove_list) > MAX_OPS:
-                raise ValueError(f"{layer}.remove must be a list of at most {MAX_OPS} note IDs")
-            if not isinstance(update_list, list) or len(update_list) > MAX_OPS:
-                raise ValueError(f"{layer}.update must be a list of at most {MAX_OPS} note updates")
-            if not isinstance(add_list, list) or len(add_list) > MAX_OPS:
-                raise ValueError(f"{layer}.add must be a list of at most {MAX_OPS} notes")
+            if not isinstance(remove_list, list):
+                raise ValueError(f"{layer}.remove must be a list of note IDs")
+            if not isinstance(update_list, list):
+                raise ValueError(f"{layer}.update must be a list of note updates")
+            if not isinstance(add_list, list):
+                raise ValueError(f"{layer}.add must be a list of notes")
+            remove_list = remove_list[:MAX_OPS]
+            update_list = update_list[:MAX_OPS]
+            add_list = add_list[:MAX_OPS]
 
             remove_set = set()
             for nid in remove_list:
