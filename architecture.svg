@@ -2,10 +2,10 @@
      role="img" aria-labelledby="diagram-title diagram-description">
   <title id="diagram-title">Game harness architecture</title>
   <desc id="diagram-description">
-    The Python agent sends resized game screenshots, recent actions, a fixed system prompt, and
-    model-authored memory to an OpenAI-compatible model API. Accepted actions go back to the live
-    simulator. A reflection schedule triggers periodic, milestone, and attempt-end reflections using
-    the same API. Audit records and evaluation flow to disk.
+    The Python harness sends native game screenshots, visual deltas, recent actions, split system
+    prompts, and MemoryStore fast_context to an OpenAI-compatible model API. Accepted controller
+    actions (1-24 frames) run on the NES emulator. Event-driven triggers invoke slow-loop
+    reflection with memory tools, while audit records and evaluation flow to disk.
   </desc>
   <defs>
     <style>
@@ -14,8 +14,9 @@
       .subtitle { font-size: 19px; fill: #3e526a; }
       .section { font-size: 15px; font-weight: 700; letter-spacing: 1.4px; fill: #314d70; }
       .heading { font-size: 23px; font-weight: 700; }
-      .body { font-size: 16.5px; fill: #3e526a; }
+      .body { font-size: 16px; fill: #3e526a; }
       .file { font: 14.5px "DejaVu Sans Mono", monospace; fill: #4a607b; }
+      .file-sm { font: 12.8px "DejaVu Sans Mono", monospace; fill: #4a607b; }
       .edge-label { font-size: 14.5px; font-weight: 600; }
       .input-label { fill: #386498; }
       .control-label { fill: #237355; }
@@ -47,11 +48,11 @@
 
   <rect width="1360" height="1080" fill="#f8fafc"/>
   <text class="title" x="42" y="74">Game harness architecture</text>
-  <text class="subtitle" x="44" y="109">How screenshots, actions, reflections, and memory flow between the game and the model API.</text>
+  <text class="subtitle" x="44" y="109">Dual-speed visual decision loop, adaptive thinking, slow-loop memory tools, and audit logging.</text>
 
   <rect x="40" y="150" width="944" height="752" rx="18" fill="#edf3f9" stroke="#bacbdd" stroke-width="2"/>
   <text class="section" x="74" y="190">PYTHON HARNESS</text>
-  <text class="file" x="255" y="190">mario_agent.py · CLI and run setup</text>
+  <text class="file" x="255" y="190">cli.py · CLI and run setup</text>
   <text class="section" x="1048" y="307">INFERENCE BACKEND</text>
 
   <g class="wire input">
@@ -76,7 +77,7 @@
   <text class="edge-label input-label" x="966" y="424" text-anchor="middle">Model output</text>
   <text class="edge-label control-label" x="703" y="527">Accepted decision</text>
   <text class="edge-label control-label" x="84" y="701">Apply accepted inputs frame by frame</text>
-  <text class="edge-label memory-label" x="504" y="747">Read every turn · updated on reflection</text>
+  <text class="edge-label memory-label" x="504" y="747">fast_context per turn · tools on reflection</text>
   <text class="edge-label audit-label" x="674" y="927">Run records</text>
 
   <g>
@@ -89,59 +90,59 @@
     <rect x="76" y="381" width="298" height="122" rx="12" fill="#ffffff" stroke="#aabed3" stroke-width="1.7"/>
     <text class="heading" x="95" y="416">Observation</text>
     <text class="file" x="95" y="439">observation.py</text>
-    <text class="body" x="95" y="465">Resized screenshots (192×192)</text>
-    <text class="body" x="95" y="488">Recent &amp; full-attempt actions</text>
+    <text class="body" x="95" y="465">Native screenshots (256×240)</text>
+    <text class="body" x="95" y="488">Keyframes, deltas, &amp; actions</text>
   </g>
   <g>
     <rect x="76" y="551" width="298" height="124" rx="12" fill="#ffffff" stroke="#aabed3" stroke-width="1.7"/>
     <text class="heading" x="95" y="586">Reflection schedule</text>
     <text class="file" x="95" y="610">reflection.py</text>
-    <text class="body" x="95" y="636">Periodic, milestone, &amp; end-of-run</text>
-    <text class="body" x="95" y="659">triggers use the same model</text>
+    <text class="body" x="95" y="636">Surprise, periodic, milestone,</text>
+    <text class="body" x="95" y="659">&amp; attempt-end triggers</text>
   </g>
   <g>
     <rect x="494" y="221" width="390" height="66" rx="12" fill="#ffffff" stroke="#aabed3" stroke-width="1.7"/>
-    <text class="heading" x="516" y="249">Fixed system prompt</text>
-    <text class="file" x="516" y="273">system_prompt.txt</text>
+    <text class="heading" x="516" y="249">Fixed system prompts</text>
+    <text class="file-sm" x="516" y="273">decision_prompt.txt · reflection_prompt.txt</text>
   </g>
   <g>
     <rect x="494" y="316" width="390" height="173" rx="13" fill="#dce9f8" stroke="#688bb5" stroke-width="1.9"/>
     <text class="heading" x="516" y="355">Agent loop</text>
     <text class="file" x="516" y="379">agent.py · model.py</text>
-    <text class="body" x="516" y="411">Assemble KV-cached context</text>
-    <text class="body" x="516" y="435">Send decision &amp; reflection requests</text>
-    <text class="body" x="516" y="459">Validate JSON &amp; retry format errors</text>
+    <text class="body" x="516" y="411">KV-cached fast loop + adaptive thinking</text>
+    <text class="body" x="516" y="435">Slow-loop reflection with memory tools</text>
+    <text class="body" x="516" y="459">Tolerant JSON parsing &amp; retry fallback</text>
   </g>
   <g>
     <rect x="494" y="555" width="390" height="112" rx="12" fill="#e2f2e9" stroke="#82b69c" stroke-width="1.7"/>
     <text class="heading" x="516" y="590">Controller action</text>
     <text class="file" x="516" y="614">action.py</text>
-    <text class="body" x="516" y="641">Model-selected buttons &amp; frames (1–60)</text>
+    <text class="body" x="516" y="641">Model-selected buttons &amp; frames (1–24)</text>
   </g>
   <g>
     <rect x="494" y="761" width="390" height="115" rx="12" fill="#fff3da" stroke="#c6a365" stroke-width="1.7"/>
     <text class="heading" x="516" y="793">Memory</text>
-    <text class="file" x="516" y="816">memory.py</text>
-    <text class="body" x="516" y="841">Working scratchpad in RAM</text>
-    <text class="body" x="516" y="863">Episodic &amp; semantic notes on disk</text>
+    <text class="file" x="516" y="816">memory.py · MemoryStore</text>
+    <text class="body" x="516" y="841">Fast context: goals, pinned slots, working</text>
+    <text class="body" x="516" y="863">Searchable knowledge, skills, &amp; episodes</text>
   </g>
   <g>
     <rect x="1048" y="331" width="272" height="155" rx="13" fill="#eee8f9" stroke="#a290c8" stroke-width="1.8"/>
     <text class="heading" x="1068" y="370">Model API</text>
     <text class="body" x="1068" y="401">OpenAI-compatible Chat API</text>
     <text class="body" x="1068" y="426">Local server or remote host</text>
-    <text x="1068" y="458" font-size="15.5" font-weight="700" fill="#554179">Chooses every action</text>
+    <text x="1068" y="458" font-size="15.5" font-weight="700" fill="#554179">Chooses actions &amp; reflects</text>
   </g>
   <g>
     <rect x="40" y="942" width="1280" height="104" rx="13" fill="#ffffff" stroke="#bacbdd" stroke-width="1.7"/>
     <path d="M655 962 V1026" stroke="#d7e1ed" stroke-width="1.5"/>
     <text class="heading" x="65" y="974">Audit trail</text>
     <text class="file" x="206" y="974">recorder.py</text>
-    <text class="body" x="65" y="1003">Requests, responses, actions, &amp; memory updates</text>
+    <text class="body" x="65" y="1003">Requests, responses, actions, &amp; memory tools</text>
     <text class="body" x="65" y="1026">Trace any controller action by its call ID</text>
     <text class="heading" x="681" y="974">Evaluation</text>
     <text class="file" x="832" y="974">evaluation.py</text>
     <text class="body" x="681" y="1003">Frames, outcomes, button counts, &amp; latency</text>
-    <text class="body" x="681" y="1026">Non-privileged history for reflection; x_pos offline</text>
+    <text class="body" x="681" y="1026">Non-privileged history &amp; failure zones; x_pos offline</text>
   </g>
 </svg>

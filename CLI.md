@@ -1,19 +1,19 @@
 # CLI Reference
 
-Run `mario_agent.py` from the repository root:
+Run `cli.py` from the repository root:
 
 ```text
-uv run --locked --python 3.13 mario_agent.py [OPTIONS]
+uv run --locked --python 3.13 cli.py [OPTIONS]
 ```
 
-All options are optional. Run `uv run --locked --python 3.13 mario_agent.py --help` to print the built-in help message.
+All options are optional. Run `uv run --locked --python 3.13 cli.py --help` to print the built-in help message.
 
 ## Common examples
 
 Connect to a local OpenAI-compatible API:
 
 ```bash
-LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \
+LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
   --base-url http://localhost:8888/ \
   --model unsloth/Qwen3.5-9B-GGUF:Q6_K
 ```
@@ -21,7 +21,7 @@ LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \
 Connect to DeepSeek (`deepseek-flash`) with `json_object` format, thinking disabled for decisions, and thinking enabled for reflections:
 
 ```bash
-LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 mario_agent.py \
+LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 cli.py \
   --base-url https://api.deepseek.com \
   --model deepseek-flash \
   --response-format json_object \
@@ -32,7 +32,7 @@ LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 mario_agent.py \
 Run headless with fixed attempt/decision limits and an isolated memory file:
 
 ```bash
-uv run --locked --python 3.13 mario_agent.py \
+uv run --locked --python 3.13 cli.py \
   --display none --max-attempts 5 --max-decisions 300 \
   --memory-file memory/trial-a.json --reset-memory --runs-dir runs/trial-a
 ```
@@ -40,7 +40,7 @@ uv run --locked --python 3.13 mario_agent.py \
 Resize screenshots to `192x192` or drop to 2 images per decision for lower latency:
 
 ```bash
-uv run --locked --python 3.13 mario_agent.py --observation-frames 2 --image-size 192x192
+uv run --locked --python 3.13 cli.py --observation-frames 2 --image-size 192x192
 ```
 
 ## Game and display options

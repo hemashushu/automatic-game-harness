@@ -47,7 +47,7 @@ By default, the agent opens a live game window, sends three native-resolution sc
 Connect to a local OpenAI-compatible server on port `8888`:
 
 ```bash
-LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \
+LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
   --base-url http://localhost:8888/ \
   --model unsloth/Qwen3.5-9B-GGUF:Q6_K
 ```
@@ -57,7 +57,7 @@ LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \
 Connect to DeepSeek (`deepseek-flash`) with `json_object` output, thinking disabled on gameplay decisions, and thinking enabled only during reflections:
 
 ```bash
-LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 mario_agent.py \
+LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 cli.py \
   --base-url https://api.deepseek.com \
   --model deepseek-flash \
   --response-format json_object \
@@ -73,7 +73,7 @@ LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 mario_agent.py \
 Run without a game window using fixed budgets and an isolated memory file:
 
 ```bash
-LLM_API_KEY="your-api-key" uv run --locked --python 3.13 mario_agent.py \
+LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
   --base-url http://localhost:8888/ \
   --model unsloth/Qwen3.5-9B-GGUF:Q6_K \
   --display none --max-attempts 10 --max-decisions 500 \

@@ -8,7 +8,7 @@ from pathlib import Path
 import gymnasium as gym
 import requests
 
-from game_harness.agent import Agent, DEFAULT_REFLECTION_MAX_TOKENS
+from game_harness.agent import Agent, DEFAULT_REFLECTION_MAX_TOKENS, detect_thinking_state
 from game_harness.environment import MarioEnvironment
 from game_harness.memory import Memory
 from game_harness.model import ModelClient
@@ -138,6 +138,17 @@ def main():
             agent = Agent(env, model, memory, recorder, prompts, args)
             print(f"{args.env} | {model.name} | {model.url}", flush=True)
             print(f"Audit log: {recorder.path}", flush=True)
+            decision_thinking = detect_thinking_state(args.extra_body)
+            merged_reflection_extra = dict(args.extra_body or {})
+            merged_reflection_extra.update(args.reflection_extra_body or {})
+            reflection_thinking = detect_thinking_state(merged_reflection_extra)
+            adaptive_active = bool(args.adaptive_thinking and args.reflection_extra_body)
+            print(
+                f"Modes: decision thinking={decision_thinking} | "
+                f"reflection thinking={reflection_thinking} | "
+                f"adaptive-thinking={'on' if adaptive_active else 'off'}",
+                flush=True,
+            )
             result = "error"
             try:
                 result = agent.run()

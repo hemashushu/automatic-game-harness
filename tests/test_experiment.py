@@ -1,7 +1,8 @@
 import argparse
 import base64
+from contextlib import redirect_stdout
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,13 +16,13 @@ from PIL import Image
 import requests
 
 from game_harness.action import Action
-from game_harness.agent import Agent
+from game_harness.agent import Agent, detect_thinking_state, format_thinking_status
 from game_harness.environment import MarioEnvironment
 from game_harness.memory import MAX_TOOL_CALLS_PER_ROUND, Memory, MemoryStore
 from game_harness.model import ModelClient, Reply
 from game_harness.observation import Observation
 from game_harness.recorder import Recorder
-from mario_agent import json_object_arg, parse_args
+from cli import json_object_arg, parse_args
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS = {
@@ -1007,6 +1008,74 @@ class HarnessTest(unittest.TestCase):
         reqs = self.events(agent, "model_request")
         self.assertTrue(reqs[3]["user_data"]["final_reflection_round"])
         self.assertIn("format_error", reqs[4]["user_data"])
+
+    def test_stdout_reports_thinking_state_and_reflection_triggers(self):
+        self.assertEqual(detect_thinking_state({"thinking": {"type": "disabled"}}), "off")
+        self.assertEqual(detect_thinking_state({"thinking": {"type": "enabled"}}), "on")
+        self.assertEqual(detect_thinking_state({"enable_thinking": True}), "on")
+        self.assertEqual(detect_thinking_state({"chat_template_kwargs": {"enable_thinking": False}}), "off")
+        self.assertEqual(detect_thinking_state({"reasoning_effort": "medium"}), "on")
+        self.assertEqual(detect_thinking_state({"reasoning_effort": "none"}), "off")
+        self.assertEqual(detect_thinking_state({}), "default")
+        self.assertEqual(
+            format_thinking_status({"thinking": {"type": "enabled"}}, adaptive_reason="post_surprise"),
+            "thinking=on (adaptive:post_surprise)",
+        )
+        self.assertEqual(
+            format_thinking_status({}, adaptive_reason="visual_stall"),
+            "thinking=adaptive(visual_stall)",
+        )
+
+        class SurpriseEnv(FakeEnvironment):
+            def __init__(self, frame_values, outcomes):
+                super().__init__(outcomes)
+                self.frame_values = list(frame_values)
+                self.step_idx = 0
+
+            def reset(self):
+                self.resets += 1
+                self.position = 40
+                self.step_idx = 0
+                return np.full((8, 8, 3), self.frame_values[0], dtype=np.uint8)
+
+            def step(self, buttons):
+                self.executed.append(buttons)
+                self.step_idx += 1
+                val = self.frame_values[self.step_idx]
+                return np.full((8, 8, 3), val, dtype=np.uint8), next(self.outcomes)
+
+        env = SurpriseEnv([0, 240, 240], ["in_progress", "cleared"])
+        model = FakeModel([
+            decision(["right"], 1),
+            reflection(text=None, tool_calls=[tool_call("memory_search", query="room")]),
+            reflection(
+                text="Entered a new room",
+                working="Explore new room",
+                tool_calls=[tool_call("memory_upsert", category="episodes", title="Room shift", text="Saw surprise")],
+            ),
+            decision(["right"], 1),
+            reflection(text="Cleared after surprise"),
+        ])
+        agent = self.make_agent(
+            model,
+            env,
+            reflect_every=10,
+            extra_body={"thinking": {"type": "disabled"}},
+            reflection_extra_body={"thinking": {"type": "enabled"}},
+            adaptive_thinking=True,
+        )
+        buf = StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(agent.run(), "cleared")
+        out = buf.getvalue()
+        self.assertIn("#0001 call=1 right 1/1 frames | total=1 | in_progress | thinking=off |", out)
+        self.assertIn("[reflection] triggered: surprise_reflection (frame=1, outcome=in_progress, thinking=on", out)
+        self.assertIn("[reflection] round 1/3 call=2 tools=[memory_search]", out)
+        self.assertIn("[reflection] surprise_reflection recorded (call=3, rounds=2, tools=[memory_search, memory_upsert], thinking=on,", out)
+        self.assertIn("[decision] call=4 thinking=on (adaptive:post_surprise) | waiting...", out)
+        self.assertIn("#0002 call=4 right 1/1 frames | total=2 | cleared | thinking=on (adaptive:post_surprise) |", out)
+        self.assertIn("[reflection] triggered: attempt_end_reflection (frame=2, outcome=cleared, thinking=on)", out)
+        self.assertIn("[reflection] attempt_end_reflection recorded (call=5, rounds=1, thinking=on,", out)
 
 
 if __name__ == "__main__":

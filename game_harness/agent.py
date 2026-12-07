@@ -58,6 +58,52 @@ def require_keys(data, keys):
         raise ValueError(f"expected exactly these fields: {', '.join(keys)}")
 
 
+_OFF_EFFORT_VALUES = frozenset({"", "none", "off", "disabled"})
+
+
+def detect_thinking_state(extra_body):
+    """Infer whether thinking/reasoning is enabled, disabled, or left to server default."""
+    if not isinstance(extra_body, dict) or not extra_body:
+        return "default"
+    thinking = extra_body.get("thinking")
+    if isinstance(thinking, dict):
+        kind = str(thinking.get("type", "")).strip().lower()
+        if kind == "enabled":
+            return "on"
+        if kind == "disabled":
+            return "off"
+        if isinstance(thinking.get("enabled"), bool):
+            return "on" if thinking["enabled"] else "off"
+    elif isinstance(thinking, bool):
+        return "on" if thinking else "off"
+    enable_thinking = extra_body.get("enable_thinking")
+    if isinstance(enable_thinking, bool):
+        return "on" if enable_thinking else "off"
+    kwargs = extra_body.get("chat_template_kwargs")
+    if isinstance(kwargs, dict) and isinstance(kwargs.get("enable_thinking"), bool):
+        return "on" if kwargs["enable_thinking"] else "off"
+    effort = extra_body.get("reasoning_effort")
+    if isinstance(effort, str):
+        return "off" if effort.strip().lower() in _OFF_EFFORT_VALUES else "on"
+    reasoning = extra_body.get("reasoning")
+    if isinstance(reasoning, dict):
+        if isinstance(reasoning.get("enabled"), bool):
+            return "on" if reasoning["enabled"] else "off"
+        if isinstance(reasoning.get("effort"), str):
+            return "off" if reasoning["effort"].strip().lower() in _OFF_EFFORT_VALUES else "on"
+    return "default"
+
+
+def format_thinking_status(extra_body, adaptive_reason=None):
+    """Format a compact status label describing active thinking mode and adaptive trigger."""
+    state = detect_thinking_state(extra_body)
+    if adaptive_reason:
+        if state in ("on", "off"):
+            return f"thinking={state} (adaptive:{adaptive_reason})"
+        return f"thinking=adaptive({adaptive_reason})"
+    return f"thinking={state}"
+
+
 class Agent:
     def __init__(self, environment, model, memory, recorder, prompts, args):
         self.env = environment
@@ -71,6 +117,7 @@ class Agent:
         self.decisions = 0
         self._post_surprise_decision = False
         self._last_adaptive_decision = -ADAPTIVE_THINKING_COOLDOWN
+        self._last_consult_meta = {}
         self.schemas = {
             "decision": object_schema({
                 "buttons": {"type": "array", "items": {"type": "string", "enum": list(environment.buttons)},
@@ -186,6 +233,18 @@ class Agent:
         system_prompt = self.prompts[schema_name]
         wait_callback = getattr(self.env, "pump_events", self.env.present) if self.env.visible else None
         total_rounds = MAX_REFLECTION_TOOL_ROUNDS if reflection else 1
+        total_latency_ms = 0.0
+        all_tools = []
+        if reflection:
+            details = [
+                f"frame={self.evaluation.current['frames']}",
+                f"outcome={outcome}",
+                format_thinking_status(extra_body),
+            ]
+            if event == "surprise_reflection":
+                details.append(f"hist={observation.last_hist_delta:.2f}")
+                details.append(f"pixel={observation.last_pixel_delta:.2f}")
+            print(f"  [reflection] triggered: {event} ({', '.join(details)})", flush=True)
         for round_idx in range(total_rounds):
             is_final_round = reflection and (round_idx == total_rounds - 1)
             if is_final_round:
@@ -201,6 +260,15 @@ class Agent:
                     active_max_tokens = default_max_tokens
                     active_adaptive_reason = adaptive_reason
                 call_id = self.evaluation.calls + 1
+                thinking_label = format_thinking_status(active_extra_body, active_adaptive_reason)
+                if attempt_idx > 0:
+                    print(
+                        f"  [retry {attempt_idx}/{self.args.format_retries}] {event} call={call_id} "
+                        f"{thinking_label} (error: {clip_text(last_error or '', 80)})",
+                        flush=True,
+                    )
+                elif not reflection and active_adaptive_reason is not None:
+                    print(f"  [decision] call={call_id} {thinking_label} | waiting...", flush=True)
                 user_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
                 body = {
                     "model": self.model.name,
@@ -234,6 +302,7 @@ class Agent:
                                         error=str(exc))
                     raise
                 latency = (perf_counter() - start) * 1000
+                total_latency_ms += latency
                 self.evaluation.model_call(latency)
                 if reply.error:
                     self.recorder.event("model_response", call_id=call_id, status="api_error", latency_ms=latency,
@@ -298,6 +367,7 @@ class Agent:
                     if parsed_result["working"] is not None:
                         self.memory.set_working(parsed_result["working"])
                     if tool_results:
+                        all_tools.extend(tc["name"] for tc in tool_results)
                         self.recorder.event("memory_tools", call_id=call_id, round=round_idx + 1, calls=tool_results)
                     if parsed_result["reflection"] is not None:
                         self.recorder.event("memory_update", call_id=call_id, memory=self.memory.snapshot())
@@ -306,7 +376,19 @@ class Agent:
                         observation.clear_keyframes()
                         if event == "surprise_reflection":
                             self._post_surprise_decision = True
+                        self._last_consult_meta = {
+                            "thinking": thinking_label,
+                            "latency_ms": total_latency_ms,
+                            "rounds": round_idx + 1,
+                            "tools": all_tools,
+                        }
                         return call_id, None
+                    tools_summary = ", ".join(tc["name"] for tc in tool_results)
+                    print(
+                        f"  [reflection] round {round_idx + 1}/{total_rounds} call={call_id} "
+                        f"tools=[{tools_summary}] ({latency / 1000:.2f}s) -> next round",
+                        flush=True,
+                    )
                     data.setdefault("tool_results", []).append({"round": round_idx + 1, "results": tool_results})
                     if mutated or parsed_result["working"] is not None:
                         data["memory"] = self.memory.slow_context()
@@ -316,11 +398,22 @@ class Agent:
                     self._post_surprise_decision = False
                 else:
                     self._post_surprise_decision = False
+                self._last_consult_meta = {
+                    "thinking": thinking_label,
+                    "latency_ms": latency,
+                    "adaptive_reason": active_adaptive_reason,
+                }
                 return call_id, action
             else:
                 if reflection:
                     observation.clear_keyframes()
                     self.recorder.event("reflection_skipped", phase=event, outcome=outcome, error=last_error)
+                    self._last_consult_meta = {
+                        "thinking": format_thinking_status(extra_body),
+                        "latency_ms": total_latency_ms,
+                        "rounds": round_idx + 1,
+                        "tools": all_tools,
+                    }
                     return None, None
                 raise RuntimeError(f"Model returned invalid {schema_name} output after all format retries.")
 
@@ -372,8 +465,13 @@ class Agent:
                 attempt["outcome"] = outcome
                 if outcome != "in_progress":
                     self.recorder.event("attempt_end", **attempt)
-                print(f"  #{self.decisions:04d} call={call_id} {'+'.join(action.buttons) or 'release'} "
-                      f"{executed}/{action.frames} frames | total={attempt['frames']} | {outcome}", flush=True)
+                meta = self._last_consult_meta
+                print(
+                    f"  #{self.decisions:04d} call={call_id} {'+'.join(action.buttons) or 'release'} "
+                    f"{executed}/{action.frames} frames | total={attempt['frames']} | {outcome} | "
+                    f"{meta.get('thinking', 'thinking=default')} | {meta.get('latency_ms', 0.0) / 1000:.2f}s",
+                    flush=True,
+                )
                 event = self.schedule.after_action(
                     attempt["decisions"],
                     outcome,
@@ -384,10 +482,27 @@ class Agent:
                 )
                 if event:
                     reflection_id, _ = self.consult(event, observation, outcome)
+                    rmeta = self._last_consult_meta
                     if reflection_id is not None:
-                        print(f"  {event} recorded (call {reflection_id})", flush=True)
+                        tools_part = (
+                            f", tools=[{', '.join(rmeta['tools'])}]"
+                            if rmeta.get("tools")
+                            else ""
+                        )
+                        print(
+                            f"  [reflection] {event} recorded (call={reflection_id}, "
+                            f"rounds={rmeta.get('rounds', 1)}{tools_part}, "
+                            f"{rmeta.get('thinking', 'thinking=default')}, "
+                            f"{rmeta.get('latency_ms', 0.0) / 1000:.2f}s)",
+                            flush=True,
+                        )
                     else:
-                        print(f"  {event} skipped after invalid outputs", flush=True)
+                        print(
+                            f"  [reflection] {event} skipped after invalid outputs "
+                            f"({rmeta.get('thinking', 'thinking=default')}, "
+                            f"{rmeta.get('latency_ms', 0.0) / 1000:.2f}s)",
+                            flush=True,
+                        )
                 if outcome != "in_progress":
                     break
 

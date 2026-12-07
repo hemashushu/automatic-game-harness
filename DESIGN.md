@@ -10,57 +10,76 @@ In each run, the model sees the game screen, picks controller buttons, sees what
 
 To keep the test fair, the harness acts strictly as the eyes, hands, and notebook for the model:
 
-- **Two fixed system prompts ([`decision_prompt.txt`](decision_prompt.txt) and [`reflection_prompt.txt`](reflection_prompt.txt))**: Loaded once at startup and never changed during a run. Neither mentions Mario, enemies, pipes, or any game-specific rules; they only tell the model its general goal, what the input JSON means, and the dedicated JSON format for decisions vs. reflections.
-- **Basic game state and screenshots**: Each turn, the model receives recent screenshots (three native-resolution `256×240` images by default: 8 frames ago, 4 frames ago, and the current frame), the attempt number, the current game frame, the status (`in_progress`, `failed`, `cleared`, etc.), `held_buttons` still pressed from the prior action, its own recent actions, and its saved memory notes.
-- **No hidden shortcuts or game spoilers**: The harness never reads emulator RAM to give hints, never runs look-ahead simulations or save-state branching, never injects scripted combos, and never overrides the model's button choices. The emulator's horizontal `x_pos` is recorded in the logs for evaluation only—it is never shown to the model.
+- **Two fixed system prompts ([`decision_prompt.txt`](decision_prompt.txt) and [`reflection_prompt.txt`](reflection_prompt.txt))**: Loaded once at startup and never changed during a run (SHA-256 hashes logged). Neither mentions Mario, enemies, pipes, or any game-specific rules; they only explain the general goal, input fields, and the JSON schema for decisions vs. reflections.
+- **Basic game state and screenshots**: Each decision receives recent screenshots (`256×240` native resolution by default, or nearest-neighbor resized when `--image-size` is set; 3 images at `t-8`, `t-4`, and `t` by default), the attempt number, current game frame, status (`in_progress`, `failed`, `cleared`, etc.), `held_buttons` and `held_frames` carried across consecutive actions, recent actions, and read-only fast-loop memory (`goals`, up to 5 pinned `active_context` entries, and `working`).
+- **No hidden shortcuts or game spoilers**: The harness never reads emulator RAM to give hints, never runs look-ahead simulations or save-state branching, never injects scripted combos, and never overrides the model's button choices. The emulator's horizontal `x_pos` is recorded in the logs for offline evaluation only—it is never shown to the model.
 
 ## How a game step works
 
 1. The game pauses while the model looks at the current state and returns a compact JSON action: which buttons to press (`buttons`) and how many game frames to hold them (`frames`, from 1 to 24). Returning `[]` releases all buttons.
 2. Keeping the same button listed across consecutive actions holds that button down continuously without releasing it.
-3. The harness runs the emulator one frame at a time for that duration (stopping early if the attempt ends), records the actual frames executed, and pauses again for the next decision.
-4. If the model returns invalid JSON or an illegal button combination, the harness sends the error message back and allows a small number of retries (`--format-retries`). If decision retries run out or the API server fails, the run stops; if reflection format retries run out, that reflection is skipped so gameplay continues. When `--reflection-extra-body` is configured, `--adaptive-thinking` (enabled by default) temporarily enables thinking for single high-risk decisions—after a visual stall, right after a `surprise_reflection`, or when approaching a recurring prior failure frame zone—with automatic fallback to base `--extra-body` on retry.
+3. The harness runs the emulator one frame at a time for that duration (stopping early if the attempt ends), records the actual frames executed along with visual pixel/histogram deltas, and pauses again for the next decision.
+4. Fields in each request are ordered from least to most frequently changing to maximize KV prefix cache reuse across turns.
+5. **Tolerant parsing and fallback**: Model responses go through tolerant JSON object extraction and length/count clipping so minor formatting noise or verbosity does not crash long runs. Invalid JSON or illegal button combinations trigger error feedback up to `--format-retries` times. If decision retries run out or the API fails, the run stops; if reflection retries run out, that reflection is skipped (`reflection_skipped`) and gameplay continues.
+6. **Adaptive slow-thinking (`--adaptive-thinking`)**: Fast `decision` turns normally run tool-free with `--extra-body` (`768` `max_tokens`). When `--reflection-extra-body` is configured and `--adaptive-thinking` is enabled (the default), the harness temporarily escalates a single decision (capped at `3072` `max_tokens`, cooldown 3 decisions) upon high-risk or unexpected conditions:
+   - `post_surprise`: the decision immediately following a `surprise_reflection`
+   - `visual_stall`: consecutive actions with held buttons but almost no screen change (`pixel_delta < 0.015` for `>= 2` decisions)
+   - `recurring_failure_zone`: approaching a frame count where the agent previously failed repeatedly
+   - `sustained_action_hold`: holding a non-directional button continuously for `>= 48` frames
+   If an escalated decision fails formatting, retry automatically falls back to base `--extra-body`.
 
 ## Reflection and memory
 
-Every so often, the harness asks the model to pause and reflect instead of picking a button:
+### Event-driven triggers and keyframe window
 
-- **`surprise_reflection`**: Triggered automatically (with cooldown) when an action causes a sharp pure-visual scene/palette transition.
-- **`periodic_reflection`**: Every 20 actions by default (`--reflect-every`).
-- **`milestone_reflection`**: Once per attempt (after at least 2 completed attempts) if the model survives significantly longer than its previous best (`max(best_prior_frames + 60, int(best_prior_frames * 1.5))`), so it can capture what worked while it is still fresh.
+During gameplay, [`reflection.py`](game_harness/reflection.py) pauses the fast loop to reflect on four triggers:
+
+- **`surprise_reflection`**: Triggered automatically (with a 4-decision cooldown) when an action causes a sharp pure-visual transition (`frame_hist_delta >= 0.25` and `frame_pixel_delta >= 0.15`), such as entering a new room or hitting a sudden screen change, without reading RAM.
+- **`periodic_reflection`**: Every 20 accepted actions by default (`--reflect-every`).
+- **`milestone_reflection`**: Once per attempt (after at least 2 completed attempts) when survival exceeds `max(best_prior_frames + 60, int(best_prior_frames * 1.5))`, capturing what worked while fresh.
 - **`attempt_end_reflection`**: Whenever an attempt ends in a clear, failure, timeout, or budget limit.
 
-During reflection, the model gets up to 3 trailing screenshots (`t-24`, `t-12`, and `t`) plus up to 2 high-change keyframes retained from earlier in the current segment, a compressed log of all actions from frame 0 of the current attempt (`attempt_actions`), and non-privileged history from earlier attempts (`attempt_history`, including past survival frame counts and cumulative `button_counts` so it can notice underused buttons).
+[`observation.py`](game_harness/observation.py) keeps a per-action keyframe buffer across the active reflection segment. During reflection, the model receives up to 3 trailing screenshots (`t-24`, `t-12`, and `t`) plus up to 2 earlier high-delta keyframes from that segment, alongside `attempt_actions` (compressed from frame 0 with `consecutive_decisions` counts) and non-privileged `attempt_history` (prior survival frames and cumulative `button_counts` to reveal underused inputs).
 
-The model maintains a four-part structured memory backed by `MemoryStore` (`JsonMemoryStore` in `memory.py`, SQLite-ready):
+### Four-part structured memory (`MemoryStore`)
 
-| Layer | Purpose | How it is stored |
+Long-term experience is managed by a backend-agnostic `MemoryStore` interface ([`game_harness/memory.py`](game_harness/memory.py)), currently backed by `JsonMemoryStore` (atomic JSON writes with automatic migration from legacy v2 memory files, pure-Python BM25 + tag + substring search, LRU recency promotion on update, and SQLite-ready semantics):
+
+| Layer | Purpose | Limits & storage |
 | --- | --- | --- |
-| `working` + `goals` | Active tactical scratchpad & hierarchical goals | `working` is session-only (<= 480 chars); `goals` (`g1..`, up to 6) persist in JSON |
-| `knowledge` | World facts, map links, item/entity rules, unresolved clues | Saved as structured `{id, title, text, tags, status, evidence_ids}` entries |
-| `skills` | Verified reusable multi-step control procedures | Saved as structured `{id, title, text, tags, status, evidence_ids}` entries |
-| `episodes` | Compressed timeline of notable attempt events | Saved as structured `{id, title, text, tags, status, evidence_ids}` entries |
+| `working` + `goals` | Active tactical scratchpad & hierarchical goals | `working` is session-only (`<= 480` chars); `goals` (`g1..`, up to `6`) persist on disk |
+| `knowledge` (`k*`) | World facts, map links, entity/item rules, unresolved clues | Up to `200` entries; `{id, title, text, tags, status, evidence_ids}` |
+| `skills` (`s*`) | Verified reusable multi-step control procedures | Up to `200` entries; `{id, title, text, tags, status, evidence_ids}` |
+| `episodes` (`e*`) | Compressed timeline of notable attempt events | Up to `200` entries; `{id, title, text, tags, status, evidence_ids}` |
 
-During slow-loop reflection (up to 3 rounds), the model maintains memory and retrieves distant clues via six tools (`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, `pin_context`), following `evidence_ids` back to source episodes when checking or revising rules. Fast `decision` calls stay tool-free and receive only `goals`, up to 5 pinned `active_context` entries, and `working`.
+Inspired by mental-state-driven memory principles (MindMem, arXiv:2611.16223):
+
+- **Source-linked verification (`status`, `evidence_ids`)**: Knowledge and skill entries carry a `status` (`hypothesis`, `verified`, or `contradicted`) and `evidence_ids` linking back to supporting `episodes`, letting reflection trace and falsify superstitious rules when outcomes contradict earlier evidence.
+- **State-to-intention translation**: Reflection organizes findings across three game-agnostic dimensions—**self** (verified controls, abilities, resources), **world** (entities, map connections, interactive mechanics), and **progress/unresolved** (goals and suspended clues)—and translates durable lessons into concrete `goals`, pinned `active_context`, and a sawtooth-compacted `working` scratchpad for the next segment.
+
+### Dual-speed tool architecture
+
+- **Slow loop (`reflection`, thinking enabled, default `max_tokens=8192`)**: Runs up to `3` tool rounds (`MAX_TOOL_CALLS_PER_ROUND = 6`) against `MemoryStore` using six tools—`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, and `pin_context`—receiving `slow_context()` (`counts`, `unresolved_count`, `recent_index`, `active_context`, `goals`, `working`).
+- **Fast loop (`decision`, thinking disabled by default)**: Remains completely tool-free and KV-cache-friendly, receiving only read-only `fast_context()` (`goals`, up to `5` curated entries in `active_context`, and `working`).
 
 ## Logs and evaluation
 
 Every run creates a timestamped folder under `runs/` containing:
 
 - `decision_prompt.txt`, `reflection_prompt.txt`, and their SHA-256 hashes
-- `events.jsonl` (every model request, raw HTTP response, latency, action, memory change, and reflection, linked by `call_id`)
+- `events.jsonl` (every model request, raw HTTP response, latency, action, `memory_tools` round, and reflection/skip event, linked by `call_id`)
 - `frames/` (the exact PNG images sent to the model)
 - `summary.json` (total attempts, clears, clear rate, game frames, furthest horizontal distance, inference count, and average latency)
 
-To compare runs fairly (for example, fresh memory vs. carried-over memory), keep the model, system prompt, environment, observation settings, and budgets the same, and give each trial its own `--memory-file` and `--runs-dir`.
+To compare runs fairly (for example, fresh memory vs. carried-over memory), keep the model, system prompts, environment, observation settings, and budgets the same, and give each trial its own `--memory-file` and `--runs-dir`.
 
 ## Code layout
 
 | File | Role |
 | --- | --- |
-| [`mario_agent.py`](mario_agent.py) | CLI arguments, startup, and cleanup |
-| [`game_harness/environment.py`](game_harness/environment.py), [`game_harness/action.py`](game_harness/action.py) | NES emulator wrapper, live window display, and button validation |
-| [`game_harness/agent.py`](game_harness/agent.py), [`game_harness/observation.py`](game_harness/observation.py) | Main loop, prompt assembly, screenshot resizing/caching, and action history |
+| [`cli.py`](cli.py) | CLI arguments, prompt loading, startup, and cleanup |
+| [`game_harness/environment.py`](game_harness/environment.py), [`game_harness/action.py`](game_harness/action.py) | NES emulator wrapper, live window display, and button validation (`1–24` hold frames) |
+| [`game_harness/agent.py`](game_harness/agent.py), [`game_harness/observation.py`](game_harness/observation.py) | Dual-speed loop, adaptive thinking, prompt assembly, visual deltas, keyframe caching, and action history |
 | [`game_harness/model.py`](game_harness/model.py) | OpenAI-compatible HTTP client |
-| [`game_harness/memory.py`](game_harness/memory.py), [`game_harness/reflection.py`](game_harness/reflection.py) | Incremental memory storage and reflection triggers |
-| [`game_harness/recorder.py`](game_harness/recorder.py), [`game_harness/evaluation.py`](game_harness/evaluation.py) | Audit logging and run summary metrics |
+| [`game_harness/memory.py`](game_harness/memory.py), [`game_harness/reflection.py`](game_harness/reflection.py) | `MemoryStore` (`JsonMemoryStore`), BM25 search, slow-loop memory tools, and event-driven reflection triggers |
+| [`game_harness/recorder.py`](game_harness/recorder.py), [`game_harness/evaluation.py`](game_harness/evaluation.py) | Audit logging, recurring failure-zone tracking, and run summary metrics |
