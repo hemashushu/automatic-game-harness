@@ -5,7 +5,14 @@ import requests
 
 from .action import Action, MAX_HOLD_FRAMES
 from .evaluation import Evaluation
-from .memory import MAX_NOTES, MAX_OPS, NOTE_LIMIT, WORKING_LIMIT, clip_text
+from .memory import (
+    MAX_TOOL_CALLS_PER_ROUND,
+    MEMORY_TOOL_NAMES,
+    READ_ONLY_TOOLS,
+    WORKING_LIMIT,
+    clip_text,
+    working_value,
+)
 from .observation import Observation
 from .recorder import normalize_prompts
 from .reflection import ReflectionSchedule
@@ -16,6 +23,7 @@ DEFAULT_REFLECTION_MAX_TOKENS = 8192
 ADAPTIVE_THINKING_COOLDOWN = 3
 DIRECTIONAL_BUTTONS = frozenset({"up", "down", "left", "right"})
 SUSTAINED_ACTION_HOLD_FRAMES = 48
+MAX_REFLECTION_TOOL_ROUNDS = 3
 REFLECTION_LIMIT = 800
 
 
@@ -45,29 +53,6 @@ def object_schema(properties):
             "additionalProperties": False}
 
 
-def note_ops_schema():
-    return object_schema({
-        "add": {
-            "type": "array",
-            "items": {"type": "string", "minLength": 1, "maxLength": NOTE_LIMIT},
-            "maxItems": MAX_OPS,
-        },
-        "update": {
-            "type": "array",
-            "items": object_schema({
-                "id": {"type": "string", "minLength": 1},
-                "text": {"type": "string", "minLength": 1, "maxLength": NOTE_LIMIT},
-            }),
-            "maxItems": MAX_OPS,
-        },
-        "remove": {
-            "type": "array",
-            "items": {"type": "string", "minLength": 1},
-            "maxItems": MAX_OPS,
-        },
-    })
-
-
 def require_keys(data, keys):
     if not isinstance(data, dict) or data.keys() != set(keys):
         raise ValueError(f"expected exactly these fields: {', '.join(keys)}")
@@ -93,12 +78,16 @@ class Agent:
                 "frames": {"type": "integer", "minimum": 1, "maximum": MAX_HOLD_FRAMES},
             }),
             "reflection": object_schema({
-                "reflection": {"type": "string", "minLength": 1, "maxLength": REFLECTION_LIMIT},
-                "memory": object_schema({
-                    "working": {"anyOf": [{"type": "string", "maxLength": WORKING_LIMIT}, {"type": "null"}]},
-                    "episodic": note_ops_schema(),
-                    "semantic": note_ops_schema(),
-                }),
+                "reflection": {"anyOf": [{"type": "string", "maxLength": REFLECTION_LIMIT}, {"type": "null"}]},
+                "working": {"anyOf": [{"type": "string", "maxLength": WORKING_LIMIT}, {"type": "null"}]},
+                "tool_calls": {
+                    "type": "array",
+                    "maxItems": MAX_TOOL_CALLS_PER_ROUND,
+                    "items": object_schema({
+                        "name": {"type": "string", "enum": list(MEMORY_TOOL_NAMES)},
+                        "arguments": {"type": "object"},
+                    }),
+                },
             }),
         }
 
@@ -131,12 +120,11 @@ class Agent:
     def consult(self, event, observation, outcome):
         reflection = event != "decision"
         schema_name = "reflection" if reflection else "decision"
-        memory = self.memory.snapshot()
         # Order fields from least to most frequently changing to maximize KV prefix cache reuse.
         data = {
             "available_buttons": list(self.env.buttons),
             "max_hold_frames": MAX_HOLD_FRAMES,
-            "memory": {layer: memory[layer] for layer in ("semantic", "episodic", "working")},
+            "memory": self.memory.slow_context() if reflection else self.memory.fast_context(),
             "attempt": self.evaluation.current["attempt"],
             "recent_actions": observation.recent_actions(),
             "event": event,
@@ -162,7 +150,6 @@ class Agent:
             frame_records.append({"frame": index, "png": self.recorder.image(png)})
             images.append({"type": "image_url", "image_url": {"url": data_url}})
         if reflection:
-            data["max_notes"] = MAX_NOTES
             data["attempt_history"] = self.evaluation.attempt_history()
             data["attempt_actions"] = observation.attempt_actions()
         else:
@@ -198,99 +185,144 @@ class Agent:
             default_max_tokens = DEFAULT_DECISION_MAX_TOKENS
         system_prompt = self.prompts[schema_name]
         wait_callback = getattr(self.env, "pump_events", self.env.present) if self.env.visible else None
-        last_error = None
-        for attempt_idx in range(self.args.format_retries + 1):
-            if adaptive_reason is not None and attempt_idx > 0:
-                active_extra_body = dict(base_extra_body)
-                active_max_tokens = DEFAULT_DECISION_MAX_TOKENS
-                active_adaptive_reason = None
-            else:
-                active_extra_body = extra_body
-                active_max_tokens = default_max_tokens
-                active_adaptive_reason = adaptive_reason
-            call_id = self.evaluation.calls + 1
-            user_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-            body = {
-                "model": self.model.name,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": [{"type": "text", "text": user_text}, *images]},
-                ],
-                "stream": False,
-                "temperature": self.args.temperature,
-                "max_tokens": active_max_tokens,
-            }
-            if response_format is not None:
-                body["response_format"] = response_format
-            if active_extra_body:
-                body.update(active_extra_body)
-            self.recorder.event(
-                "model_request", call_id=call_id, prompt_sha256=self.recorder.prompt_hashes[schema_name],
-                endpoint=self.model.url, model=self.model.name, user_data=data, user_text=user_text,
-                images=frame_records, response_format=response_format, extra_body=active_extra_body,
-                adaptive_reason=active_adaptive_reason, temperature=body["temperature"],
-                max_tokens=body["max_tokens"],
-            )
-            start = perf_counter()
-            try:
-                reply = self.model.request(body, wait_callback)
-            except (requests.RequestException, KeyboardInterrupt) as exc:
+        total_rounds = MAX_REFLECTION_TOOL_ROUNDS if reflection else 1
+        for round_idx in range(total_rounds):
+            is_final_round = reflection and (round_idx == total_rounds - 1)
+            if is_final_round:
+                data["final_reflection_round"] = True
+            last_error = None
+            for attempt_idx in range(self.args.format_retries + 1):
+                if adaptive_reason is not None and attempt_idx > 0:
+                    active_extra_body = dict(base_extra_body)
+                    active_max_tokens = DEFAULT_DECISION_MAX_TOKENS
+                    active_adaptive_reason = None
+                else:
+                    active_extra_body = extra_body
+                    active_max_tokens = default_max_tokens
+                    active_adaptive_reason = adaptive_reason
+                call_id = self.evaluation.calls + 1
+                user_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                body = {
+                    "model": self.model.name,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": [{"type": "text", "text": user_text}, *images]},
+                    ],
+                    "stream": False,
+                    "temperature": self.args.temperature,
+                    "max_tokens": active_max_tokens,
+                }
+                if response_format is not None:
+                    body["response_format"] = response_format
+                if active_extra_body:
+                    body.update(active_extra_body)
+                self.recorder.event(
+                    "model_request", call_id=call_id, prompt_sha256=self.recorder.prompt_hashes[schema_name],
+                    endpoint=self.model.url, model=self.model.name, user_data=data, user_text=user_text,
+                    images=frame_records, response_format=response_format, extra_body=active_extra_body,
+                    adaptive_reason=active_adaptive_reason, temperature=body["temperature"],
+                    max_tokens=body["max_tokens"],
+                )
+                start = perf_counter()
+                try:
+                    reply = self.model.request(body, wait_callback)
+                except (requests.RequestException, KeyboardInterrupt) as exc:
+                    latency = (perf_counter() - start) * 1000
+                    self.evaluation.model_call(latency)
+                    self.recorder.event("model_response", call_id=call_id, latency_ms=latency,
+                                        status="interrupted" if isinstance(exc, KeyboardInterrupt) else "transport_error",
+                                        error=str(exc))
+                    raise
                 latency = (perf_counter() - start) * 1000
                 self.evaluation.model_call(latency)
-                self.recorder.event("model_response", call_id=call_id, latency_ms=latency,
-                                    status="interrupted" if isinstance(exc, KeyboardInterrupt) else "transport_error",
-                                    error=str(exc))
-                raise
-            latency = (perf_counter() - start) * 1000
-            self.evaluation.model_call(latency)
-            if reply.error:
-                self.recorder.event("model_response", call_id=call_id, status="api_error", latency_ms=latency,
-                                    error=reply.error, raw_http=reply.raw_http)
-                raise RuntimeError(reply.error)
+                if reply.error:
+                    self.recorder.event("model_response", call_id=call_id, status="api_error", latency_ms=latency,
+                                        error=reply.error, raw_http=reply.raw_http)
+                    raise RuntimeError(reply.error)
 
-            try:
-                result = parse_json_object(reply.content)
-                require_keys(result, self.schemas[schema_name]["required"])
+                try:
+                    result = parse_json_object(reply.content)
+                    if reflection:
+                        expected_keys = self.schemas["reflection"]["required"]
+                        if response_format_mode == "json_schema":
+                            require_keys(result, expected_keys)
+                        else:
+                            if not set(result).issubset(expected_keys):
+                                raise ValueError(f"expected only these fields: {', '.join(expected_keys)}")
+                            if "reflection" not in result and "tool_calls" not in result:
+                                raise ValueError("expected reflection or tool_calls")
+                            result = {
+                                "reflection": result.get("reflection"),
+                                "working": result.get("working"),
+                                "tool_calls": result.get("tool_calls", []),
+                            }
+                        working = working_value(result["working"])
+                        validated_calls = self.memory.validate_tool_calls(result["tool_calls"])
+                        text = result["reflection"]
+                        if text is None:
+                            if is_final_round or not validated_calls:
+                                raise ValueError("reflection must be a nonblank string")
+                            norm_reflection = None
+                        elif isinstance(text, str) and text.strip():
+                            norm_reflection = clip_text(text.strip(), REFLECTION_LIMIT)
+                        else:
+                            raise ValueError("reflection must be a nonblank string")
+                        parsed_result = {
+                            "reflection": norm_reflection,
+                            "working": working,
+                            "tool_calls": validated_calls,
+                        }
+                        action = None
+                    else:
+                        require_keys(result, self.schemas["decision"]["required"])
+                        action = Action.parse(result, self.env.buttons)
+                        parsed_result = result
+                except ValueError as exc:
+                    last_error = str(exc)
+                    self.recorder.event("model_response", call_id=call_id, status="invalid", latency_ms=latency,
+                                        raw_response=reply.content, raw_http=reply.raw_http, error=last_error)
+                    data["format_error"] = last_error
+                    continue
+
+                data.pop("format_error", None)
+                self.recorder.event("model_response", call_id=call_id, status="accepted", latency_ms=latency,
+                                    raw_response=reply.content, raw_http=reply.raw_http, parsed=parsed_result)
                 if reflection:
-                    text = result["reflection"]
-                    if not isinstance(text, str) or not text.strip():
-                        raise ValueError("reflection must be a nonblank string")
-                    result["reflection"] = clip_text(text.strip(), REFLECTION_LIMIT)
-                    patch = result["memory"]
-                    self.memory.validate_patch(patch)
-                    action = None
+                    tool_results = []
+                    mutated = False
+                    for tc in parsed_result["tool_calls"]:
+                        out = self.memory.execute_tool(tc["name"], tc["arguments"])
+                        tool_results.append({"name": tc["name"], "arguments": tc["arguments"], "result": out})
+                        if tc["name"] not in READ_ONLY_TOOLS:
+                            mutated = True
+                    if parsed_result["working"] is not None:
+                        self.memory.set_working(parsed_result["working"])
+                    if tool_results:
+                        self.recorder.event("memory_tools", call_id=call_id, round=round_idx + 1, calls=tool_results)
+                    if parsed_result["reflection"] is not None:
+                        self.recorder.event("memory_update", call_id=call_id, memory=self.memory.snapshot())
+                        self.recorder.event("reflection", call_id=call_id, phase=event, outcome=outcome,
+                                            text=parsed_result["reflection"])
+                        observation.clear_keyframes()
+                        if event == "surprise_reflection":
+                            self._post_surprise_decision = True
+                        return call_id, None
+                    data.setdefault("tool_results", []).append({"round": round_idx + 1, "results": tool_results})
+                    if mutated or parsed_result["working"] is not None:
+                        data["memory"] = self.memory.slow_context()
+                    break
+                if active_adaptive_reason is not None:
+                    self._last_adaptive_decision = self.decisions + 1
+                    self._post_surprise_decision = False
                 else:
-                    action = Action.parse(result, self.env.buttons)
-                    patch = None
-            except ValueError as exc:
-                last_error = str(exc)
-                self.recorder.event("model_response", call_id=call_id, status="invalid", latency_ms=latency,
-                                    raw_response=reply.content, raw_http=reply.raw_http, error=last_error)
-                data["format_error"] = last_error
-                continue
-
-            self.recorder.event("model_response", call_id=call_id, status="accepted", latency_ms=latency,
-                                raw_response=reply.content, raw_http=reply.raw_http, parsed=result)
-            if reflection:
-                changes = self.memory.update(patch)
-                self.recorder.event("memory_update", call_id=call_id, proposed=patch, changes=changes,
-                                    memory=self.memory.snapshot())
-                self.recorder.event("reflection", call_id=call_id, phase=event, outcome=outcome,
-                                    text=result["reflection"])
-                observation.clear_keyframes()
-                if event == "surprise_reflection":
-                    self._post_surprise_decision = True
-            elif active_adaptive_reason is not None:
-                self._last_adaptive_decision = self.decisions + 1
-                self._post_surprise_decision = False
+                    self._post_surprise_decision = False
+                return call_id, action
             else:
-                self._post_surprise_decision = False
-            return call_id, action
-        if reflection:
-            observation.clear_keyframes()
-            self.recorder.event("reflection_skipped", phase=event, outcome=outcome, error=last_error)
-            return None, None
-        raise RuntimeError(f"Model returned invalid {schema_name} output after all format retries.")
+                if reflection:
+                    observation.clear_keyframes()
+                    self.recorder.event("reflection_skipped", phase=event, outcome=outcome, error=last_error)
+                    return None, None
+                raise RuntimeError(f"Model returned invalid {schema_name} output after all format retries.")
 
     def run(self):
         while self.args.max_attempts is None or len(self.evaluation.attempts) < self.args.max_attempts:

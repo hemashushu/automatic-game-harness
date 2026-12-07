@@ -17,7 +17,7 @@ import requests
 from game_harness.action import Action
 from game_harness.agent import Agent
 from game_harness.environment import MarioEnvironment
-from game_harness.memory import MAX_NOTES, Memory
+from game_harness.memory import MAX_TOOL_CALLS_PER_ROUND, Memory, MemoryStore
 from game_harness.model import ModelClient, Reply
 from game_harness.observation import Observation
 from game_harness.recorder import Recorder
@@ -34,16 +34,12 @@ def decision(buttons, frames):
     return {"buttons": buttons, "frames": frames}
 
 
-def ops(add=(), update=(), remove=()):
-    return {"add": list(add), "update": list(update), "remove": list(remove)}
+def tool_call(name, **arguments):
+    return {"name": name, "arguments": arguments}
 
 
-def reflection(working=None, episodic=None, semantic=None):
-    return {"reflection": "Model reflection", "memory": {
-        "working": working,
-        "episodic": ops() if episodic is None else episodic,
-        "semantic": ops() if semantic is None else semantic,
-    }}
+def reflection(text="Model reflection", working=None, tool_calls=()):
+    return {"reflection": text, "working": working, "tool_calls": list(tool_calls)}
 
 
 class FakeModel:
@@ -123,9 +119,16 @@ class HarnessTest(unittest.TestCase):
         model = FakeModel([
             decision(["left", "right"], 2),
             decision(["a", "left"], 12),
-            reflection("", ops(add=["Episode from the model"]), ops(add=["Lesson from the model"])),
+            reflection(
+                working="",
+                tool_calls=[
+                    tool_call("memory_upsert", category="episodes", title="Ep 1", text="Episode from the model"),
+                    tool_call("memory_upsert", category="knowledge", title="Lesson 1", text="Lesson from the model"),
+                    tool_call("pin_context", ids=["e1", "k1"]),
+                ],
+            ),
             decision([], 1),
-            reflection(episodic=ops(remove=["e1"])),
+            reflection(tool_calls=[tool_call("memory_delete", id="e1")]),
         ])
         agent = self.make_agent(model, env)
         self.assertEqual(agent.run(), "cleared")
@@ -144,7 +147,13 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(data[2]["outcome"], "failed")
         self.assertEqual(data[2]["recent_actions"], [[0, ["a", "left"], 12, 2, "failed"]])
         self.assertEqual(data[3]["frame"], 0)
-        self.assertEqual(data[3]["memory"]["episodic"], [{"id": "e1", "text": "Episode from the model"}])
+        self.assertEqual(
+            data[3]["memory"]["active_context"],
+            [
+                {"id": "e1", "category": "episodes", "title": "Ep 1", "text": "Episode from the model"},
+                {"id": "k1", "category": "knowledge", "title": "Lesson 1", "text": "Lesson from the model"},
+            ],
+        )
         self.assertEqual(data[3]["memory"]["working"], "")
         self.assertNotIn("position", data[3])
         self.assertNotIn("furthest_x", data[3])
@@ -167,15 +176,21 @@ class HarnessTest(unittest.TestCase):
         summary = agent.evaluation.summary()
         self.assertEqual((summary["attempts"], summary["game_frames"], summary["clear_rate"]), (2, 3, 0.5))
         self.assertEqual(summary["inference_calls"], 5)
-        self.assertEqual(Memory(self.memory_file).snapshot(), {
-            "working": "", "episodic": [], "semantic": [{"id": "s1", "text": "Lesson from the model"}],
-        })
+        reloaded = Memory(self.memory_file)
+        self.assertEqual(reloaded.snapshot()["episodes"], [])
+        self.assertEqual(
+            [(e["id"], e["text"]) for e in reloaded.snapshot()["knowledge"]],
+            [("k1", "Lesson from the model")],
+        )
 
         restarted = FakeModel([decision([], 1), reflection()])
         second = self.make_agent(restarted, FakeEnvironment(["failed"]), max_attempts=1)
         self.assertEqual(second.run(), "attempt_budget_exhausted")
         first_input = json.loads(restarted.bodies[0]["messages"][1]["content"][0]["text"])
-        self.assertEqual(first_input["memory"]["semantic"], [{"id": "s1", "text": "Lesson from the model"}])
+        self.assertEqual(
+            [(e["id"], e["text"]) for e in first_input["memory"]["active_context"]],
+            [("k1", "Lesson from the model")],
+        )
 
     def test_periodic_and_budget_reflections(self):
         model = FakeModel([decision([], 1), reflection(), decision(["right"], 2), reflection()])
@@ -227,7 +242,12 @@ class HarnessTest(unittest.TestCase):
                 if data["event"] == "decision":
                     result = decision(["right"], 24)
                 else:
-                    result = reflection(episodic=ops(add=["The attempt ended"]))
+                    result = reflection(
+                        tool_calls=[
+                            tool_call("memory_upsert", category="episodes", title="Ended", text="The attempt ended"),
+                            tool_call("pin_context", ids=["e1"]),
+                        ]
+                    )
                 return Reply(json.dumps(result))
 
         env = MarioEnvironment("SuperMarioBros-1-1-v0", False, 4, 60)
@@ -240,7 +260,10 @@ class HarnessTest(unittest.TestCase):
         starts = [item for item in self.events(agent, "model_request")
                   if item["user_data"]["event"] == "decision" and item["user_data"]["frame"] == 0]
         self.assertEqual(starts[0]["images"], starts[1]["images"])
-        self.assertEqual(starts[1]["user_data"]["memory"]["episodic"], [{"id": "e1", "text": "The attempt ended"}])
+        self.assertEqual(
+            [(e["id"], e["text"]) for e in starts[1]["user_data"]["memory"]["active_context"]],
+            [("e1", "The attempt ended")],
+        )
 
     def test_model_wait_pumps_the_live_display(self):
         model = ModelClient("http://localhost:8080", "test", 1)
@@ -282,7 +305,7 @@ class HarnessTest(unittest.TestCase):
             ["available_buttons", "max_hold_frames", "memory", "attempt",
              "recent_actions", "event", "outcome", "frame", "held_buttons", "held_frames", "image_frames"],
         )
-        self.assertEqual(list(first_user["memory"].keys()), ["semantic", "episodic", "working"])
+        self.assertEqual(list(first_user["memory"].keys()), ["goals", "active_context", "working"])
 
     def test_chunked_action_history_eviction(self):
         obs = Observation()
@@ -345,67 +368,63 @@ class HarnessTest(unittest.TestCase):
 
     def test_manual_memory_reset(self):
         memory = Memory(self.memory_file)
-        memory.update({"semantic": ops(add=["Persist this"]), "working": "Only in this process"})
+        self.assertIsInstance(memory, MemoryStore)
+        memory.upsert("knowledge", "Rule", "Persist this", tags=["core"], status="verified")
+        memory.set_working("Only in this process")
         self.assertEqual(Memory(self.memory_file).snapshot()["working"], "")
-        self.assertEqual(Memory(self.memory_file, reset=True).snapshot()["semantic"], [])
-        self.assertEqual(Memory(self.memory_file).snapshot()["semantic"], [])
+        self.assertEqual(len(Memory(self.memory_file).snapshot()["knowledge"]), 1)
+        self.assertEqual(Memory(self.memory_file, reset=True).snapshot()["knowledge"], [])
+        self.assertEqual(Memory(self.memory_file).snapshot()["knowledge"], [])
 
     def test_incremental_memory_ops_upsert_cap_and_retry(self):
         memory = Memory(self.memory_file)
-        # Add notes, deduplicate identical text, update, remove, and verify monotonic IDs across reload.
-        memory.update({"semantic": ops(add=["First", "First", "Second", "Third"])})
-        self.assertEqual([n["id"] for n in memory.snapshot()["semantic"]], ["s1", "s2", "s3"])
-        self.assertEqual(MAX_NOTES, 12)
-        memory.update({"semantic": ops(update=[{"id": "s2", "text": "Second revised"}], remove=["s1"])})
-        self.assertEqual(memory.snapshot()["semantic"], [
-            {"id": "s3", "text": "Third"},
-            {"id": "s2", "text": "Second revised"},
-        ])
-        # Unknown update ID upserts cleanly; unknown remove ID is a no-op; remove wins over update.
-        memory.update({"semantic": ops(
-            update=[{"id": "attempt_3", "text": "Upserted note"}, {"id": "s3", "text": "Ignored"}],
-            remove=["nonexistent", "s3"],
-        )})
-        self.assertEqual(memory.snapshot()["semantic"], [
-            {"id": "s2", "text": "Second revised"},
-            {"id": "s4", "text": "Upserted note"},
-        ])
-        reloaded = Memory(self.memory_file)
-        for batch_start in range(0, MAX_NOTES + 1, 4):
-            batch_end = min(batch_start + 4, MAX_NOTES + 1)
-            reloaded.update({"semantic": ops(add=[f"Extra {i}" for i in range(batch_start, batch_end)])})
-        snap = reloaded.snapshot()["semantic"]
-        self.assertEqual(len(snap), MAX_NOTES)
-        self.assertEqual(snap[-1]["id"], f"s{5 + MAX_NOTES}")
-        self.assertEqual(snap[0]["id"], "s6")
-        # Updating s6 moves it to the tail so adding another note evicts untouched s7 while keeping s6.
-        reloaded.update({"semantic": ops(update=[{"id": "s6", "text": "Core rule refreshed"}], add=["Newer note"])})
-        refreshed = reloaded.snapshot()["semantic"]
-        self.assertEqual(len(refreshed), MAX_NOTES)
-        self.assertEqual(refreshed[0]["id"], "s8")
-        self.assertEqual(refreshed[-2:], [
-            {"id": "s6", "text": "Core rule refreshed"},
-            {"id": "s18", "text": "Newer note"},
-        ])
+        # Upsert deduplicates identical text, updates in LRU order, links evidence, searches, and deletes.
+        r1 = memory.upsert("episodes", "Pit fall", "Fell in pit at bridge", tags=["pit"])
+        r2 = memory.upsert("knowledge", "First", "First rule", tags=["rule"], status="hypothesis")
+        memory.upsert("knowledge", "First", "First rule", tags=["rule", "verified"], status="verified")
+        r3 = memory.upsert("knowledge", "Second", "Second rule", evidence_ids=[r1["id"]])
+        r4 = memory.upsert("knowledge", "Third", "Third rule", tags=["unresolved"])
+        self.assertEqual([n["id"] for n in memory.snapshot()["knowledge"]], ["k1", "k2", "k3"])
+
+        # Updating k2 moves it to the tail; deleting k1 removes it from knowledge and pinned_ids.
+        memory.upsert("knowledge", "Second", "Second revised", entry_id=r3["id"], status="verified")
+        memory.delete(r2["id"])
+        self.assertEqual([n["id"] for n in memory.snapshot()["knowledge"]], ["k3", "k2"])
+        self.assertEqual(memory.snapshot()["knowledge"][-1]["text"], "Second revised")
+        self.assertEqual(memory.snapshot()["knowledge"][-1]["evidence_ids"], ["e1"])
+
+        # Tag and query search + direct get
+        unresolved = memory.search(tags=["unresolved"])
+        self.assertEqual([item["id"] for item in unresolved], [r4["id"]])
+        by_query = memory.search(query="revised", category="knowledge")
+        self.assertEqual([item["id"] for item in by_query], ["k2"])
+        fetched = memory.get(["k2", "e1", "missing_id"])
+        self.assertEqual([e["id"] for e in fetched["entries"]], ["k2", "e1"])
+        self.assertEqual(fetched["missing"], ["missing_id"])
+
+        # Goals & pin_context
+        memory.update_goals([{"title": "Cross bridge", "status": "active"}, {"title": "Find key"}])
+        self.assertEqual([g["id"] for g in memory.snapshot()["goals"]], ["g1", "g2"])
+        pin_res = memory.pin_context(["k2", "e1", "nope"])
+        self.assertEqual(pin_res, {"pinned_ids": ["k2", "e1"], "ignored": ["nope"]})
 
         # Overlong notes are clipped to 360 chars and accepted; blank notes still trigger format_error retry.
         long_note = "x" * 260
         clipped_source = "y" * 361
-        env = FakeEnvironment(["cleared"])
+        env = FakeEnvironment(["in_progress", "cleared"])
         model = FakeModel([
             decision(["right"], 1),
-            reflection(semantic=ops(add=[clipped_source])),
+            reflection(tool_calls=[tool_call("memory_upsert", category="skills", title="Clip", text=clipped_source)]),
             decision(["right"], 1),
-            reflection(semantic=ops(add=["   "])),
-            reflection(semantic=ops(add=[long_note])),
+            reflection(tool_calls=[tool_call("memory_upsert", category="skills", title="Blank", text="   ")]),
+            reflection(tool_calls=[tool_call("memory_upsert", category="skills", title="Long", text=long_note)]),
         ])
         agent = self.make_agent(model, env, reflect_every=1, format_retries=1)
-        env.outcomes = iter(["in_progress", "cleared"])
         self.assertEqual(agent.run(), "cleared")
         responses = self.events(agent, "model_response")
         self.assertEqual([r["status"] for r in responses], ["accepted", "accepted", "accepted", "invalid", "accepted"])
         self.assertEqual(
-            [n["text"] for n in Memory(self.memory_file).snapshot()["semantic"][-2:]],
+            [n["text"] for n in Memory(self.memory_file).snapshot()["skills"]],
             ["y" * 360, long_note],
         )
 
@@ -455,7 +474,7 @@ class HarnessTest(unittest.TestCase):
             decision(["right"], 20),
             decision(["right"], 20),
             decision(["right", "a"], 10),
-            reflection(episodic=ops(add=["right+a cleared gap"])),
+            reflection(tool_calls=[tool_call("memory_upsert", category="episodes", title="Gap", text="right+a cleared gap")]),
             decision(["right"], 6),
             reflection(),
         ])
@@ -474,8 +493,9 @@ class HarnessTest(unittest.TestCase):
         for dr in decision_reqs:
             self.assertNotIn("attempt_history", dr)
             self.assertNotIn("attempt_actions", dr)
-            self.assertNotIn("max_notes", dr)
-        self.assertEqual(milestone_req["max_notes"], MAX_NOTES)
+            self.assertNotIn("counts", dr["memory"])
+        self.assertIn("counts", milestone_req["memory"])
+        self.assertIn("recent_index", milestone_req["memory"])
         self.assertEqual(milestone_req["attempt_history"], {
             "completed_attempts": 2,
             "best_prior_frames": 5,
@@ -536,23 +556,33 @@ class HarnessTest(unittest.TestCase):
         model = FakeModel([
             decision(["right"], 1),
             {
-                "reflection": "Omitted keys, dict add entries, and list shorthand.",
-                "memory": {
-                    "working": "Try jumping next",
-                    "episodic": {
-                        "add": [
-                            {"id": "e99", "text": "Dict with id"},
-                            {"text": "Dict without id"},
-                        ],
+                "reflection": "Omitted tool_calls/working defaults and content alias work.",
+                "tool_calls": [
+                    {
+                        "name": "memory_upsert",
+                        "arguments": {
+                            "category": "episodes",
+                            "title": "Alias episode",
+                            "content": "Stored via content alias",
+                        },
                     },
-                    "semantic": ["List shorthand note"],
-                },
+                    {
+                        "name": "memory_upsert",
+                        "arguments": {
+                            "category": "skills",
+                            "title": "Jump skill",
+                            "text": "Tap right then a",
+                            "status": "verified",
+                        },
+                    },
+                ],
             },
-            # Unknown key inside memory still fails and triggers retry.
+            # Unknown tool name still fails and triggers retry.
             decision(["right"], 1),
             {
-                "reflection": "Bad memory layer",
-                "memory": {"unknown": {}},
+                "reflection": "Bad tool call",
+                "working": None,
+                "tool_calls": [{"name": "unknown_tool", "arguments": {}}],
             },
             reflection(),
         ])
@@ -563,19 +593,18 @@ class HarnessTest(unittest.TestCase):
         ])
         self.assertEqual(model.bodies[1]["max_tokens"], 8192)
         snap = Memory(self.memory_file).snapshot()
-        self.assertEqual(snap["episodic"], [
-            {"id": "e1", "text": "Dict with id"},
-            {"id": "e2", "text": "Dict without id"},
-        ])
-        self.assertEqual(snap["semantic"], [{"id": "s1", "text": "List shorthand note"}])
+        self.assertEqual(snap["episodes"][0]["text"], "Stored via content alias")
+        self.assertEqual(snap["skills"][0]["text"], "Tap right then a")
 
     def test_split_prompts_isolate_schemas_and_validate_mapping(self):
         self.assertNotIn('"reflection"', PROMPTS["decision"])
-        self.assertNotIn('"add":[]', PROMPTS["decision"])
-        self.assertNotIn("max_notes", PROMPTS["decision"])
+        self.assertNotIn('"tool_calls"', PROMPTS["decision"])
+        self.assertNotIn("memory_search", PROMPTS["decision"])
         self.assertNotIn('{"buttons":', PROMPTS["reflection"])
         self.assertNotIn('"max_hold_frames"', PROMPTS["reflection"])
-        self.assertIn("max_notes", PROMPTS["reflection"])
+        self.assertIn("memory_search", PROMPTS["reflection"])
+        self.assertIn("pin_context", PROMPTS["reflection"])
+        self.assertIn("evidence_ids", PROMPTS["reflection"])
         with self.assertRaises(ValueError):
             Recorder(self.temp / "bad_runs", {"decision": "only"}, {})
 
@@ -609,11 +638,14 @@ class HarnessTest(unittest.TestCase):
         fenced_decision = '```json\n{"buttons":["right"],"frames":1}\n```'
         extra_brace_reflection = json.dumps({
             "reflection": "R" * 850,
-            "memory": {
-                "working": "W" * 500,
-                "episodic": {"add": ["E" * 370], "update": [], "remove": []},
-                "semantic": {"add": [f"S{i}" for i in range(5)], "update": [], "remove": []},
-            },
+            "working": "W" * 500,
+            "tool_calls": [
+                tool_call("memory_upsert", category="episodes", title="T" * 100, text="E" * 370),
+                *[
+                    tool_call("memory_upsert", category="knowledge", title=f"K{i}", text=f"S{i}")
+                    for i in range(MAX_TOOL_CALLS_PER_ROUND + 1)
+                ],
+            ],
         }) + "}"
         agent = self.make_agent(
             FakeModel([fenced_decision, extra_brace_reflection]),
@@ -624,17 +656,19 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(len(ref["text"]), 800)
         snap = agent.memory.snapshot()
         self.assertEqual(len(snap["working"]), 480)
-        self.assertEqual(len(snap["episodic"][0]["text"]), 360)
-        self.assertEqual([n["text"] for n in snap["semantic"]], ["S0", "S1", "S2", "S3"])
+        self.assertEqual(len(snap["episodes"][0]["title"]), 80)
+        self.assertEqual(len(snap["episodes"][0]["text"]), 360)
+        # MAX_TOOL_CALLS_PER_ROUND is 6: 1 episode + 5 knowledge calls kept.
+        self.assertEqual([n["text"] for n in snap["knowledge"]], [f"S{i}" for i in range(5)])
 
     def test_reflection_failure_skips_without_crashing(self):
-        Memory(self.memory_file).update({"semantic": ops(add=["Keep rule"])})
+        Memory(self.memory_file).upsert("knowledge", "Keep rule", "Keep rule", status="verified")
         model = FakeModel([
             decision(["right"], 1),
             "not json",
-            {"reflection": "   ", "memory": {"working": None, "episodic": ops(), "semantic": ops()}},
+            reflection(text="   "),
             decision(["right"], 1),
-            reflection(episodic=ops(add=["Finished cleanly"])),
+            reflection(tool_calls=[tool_call("memory_upsert", category="episodes", title="Done", text="Finished cleanly")]),
         ])
         agent = self.make_agent(
             model,
@@ -647,8 +681,8 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(len(skipped), 1)
         self.assertEqual(skipped[0]["phase"], "periodic_reflection")
         snap = Memory(self.memory_file).snapshot()
-        self.assertEqual([n["text"] for n in snap["semantic"]], ["Keep rule"])
-        self.assertEqual([n["text"] for n in snap["episodic"]], ["Finished cleanly"])
+        self.assertEqual([n["text"] for n in snap["knowledge"]], ["Keep rule"])
+        self.assertEqual([n["text"] for n in snap["episodes"]], ["Finished cleanly"])
 
     def test_default_image_size_is_native_and_held_buttons_tracks_previous_action(self):
         self.assertIsNone(parse_args([]).image_size)
@@ -878,6 +912,101 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(reqs[3]["user_data"]["held_frames"], {"right": 51})
         self.assertIsNone(reqs[3]["adaptive_reason"])
         self.assertEqual(reqs[3]["max_tokens"], 768)
+
+    def test_legacy_v2_memory_file_migrates_cleanly(self):
+        self.memory_file.write_text(json.dumps({
+            "episodic": [{"id": "e7", "text": "Died at first pit"}],
+            "semantic": [{"id": "s3", "text": "Release jump key before next jump"}],
+        }), encoding="utf-8")
+        migrated = Memory(self.memory_file)
+        snap = migrated.snapshot()
+        self.assertEqual(snap["version"], 3)
+        self.assertEqual(snap["episodes"][0]["id"], "e7")
+        self.assertEqual(snap["episodes"][0]["text"], "Died at first pit")
+        self.assertEqual(snap["knowledge"][0]["id"], "k1")
+        self.assertEqual(snap["knowledge"][0]["status"], "verified")
+        self.assertEqual(migrated.fast_context()["active_context"][0]["id"], "k1")
+
+    def test_slow_loop_multi_round_rpg_clue_retrieval_and_pin_context(self):
+        # Populate 25 entries so an early unresolved clue ("Silver key") is outside recent_index.
+        store = Memory(self.memory_file)
+        ep1 = store.upsert(
+            "episodes",
+            "Well inspection",
+            "Found silver key inside old village well",
+            tags=["village", "well"],
+        )
+        clue = store.upsert(
+            "knowledge",
+            "Silver key clue",
+            "Blacksmith said silver key opens north cavern gate",
+            tags=["cavern", "unresolved"],
+            status="hypothesis",
+            evidence_ids=[ep1["id"]],
+        )
+        store.pin_context([])
+        for idx in range(12):
+            store.upsert("knowledge", f"Filler fact {idx}", f"Filler world fact number {idx}")
+            store.upsert("episodes", f"Filler event {idx}", f"Walked across field {idx}")
+
+        # Reflection executes 3 rounds: search unresolved clues -> follow evidence_ids -> goal + pin + final reflection.
+        model = FakeModel([
+            decision(["right"], 1),
+            reflection(
+                text=None,
+                tool_calls=[tool_call("memory_search", tags=["unresolved"], limit=5)],
+            ),
+            reflection(
+                text=None,
+                tool_calls=[tool_call("memory_get", ids=[ep1["id"]])],
+            ),
+            reflection(
+                text="Matched silver key clue with north gate and pinned both for execution.",
+                working="Walk up to north cavern gate and use silver key",
+                tool_calls=[
+                    tool_call("goal_update", goals=[
+                        {"id": "g1", "title": "Unlock north cavern gate", "status": "active", "notes": "Use silver key"},
+                    ]),
+                    tool_call("pin_context", ids=[clue["id"], ep1["id"]]),
+                ],
+            ),
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(model, FakeEnvironment(["in_progress", "cleared"]), reflect_every=1)
+        self.assertEqual(agent.run(), "cleared")
+
+        tool_events = self.events(agent, "memory_tools")
+        self.assertEqual(len(tool_events), 3)
+        self.assertEqual(tool_events[0]["calls"][0]["result"][0]["id"], clue["id"])
+        self.assertEqual(tool_events[1]["calls"][0]["result"]["entries"][0]["id"], ep1["id"])
+
+        reqs = self.events(agent, "model_request")
+        # Round 2 and Round 3 reflection requests carry tool_results; Round 3 also sets final_reflection_round.
+        self.assertEqual(len(reqs[2]["user_data"]["tool_results"]), 1)
+        self.assertTrue(reqs[3]["user_data"]["final_reflection_round"])
+        # Fast decision after reflection receives pinned clue + episode + active goal without the 24 filler items.
+        post_dec = reqs[4]["user_data"]["memory"]
+        self.assertEqual([c["id"] for c in post_dec["active_context"]], [clue["id"], ep1["id"]])
+        self.assertEqual(post_dec["goals"][0]["title"], "Unlock north cavern gate")
+        self.assertEqual(post_dec["working"], "Walk up to north cavern gate and use silver key")
+
+    def test_reflection_tool_round_limit_enforces_final_round(self):
+        model = FakeModel([
+            decision(["right"], 1),
+            reflection(text=None, tool_calls=[tool_call("memory_search", query="anything")]),
+            reflection(text=None, tool_calls=[tool_call("memory_search", query="anything")]),
+            # Round 3 with reflection=None must fail validation and trigger retry with format_error.
+            reflection(text=None, tool_calls=[tool_call("memory_search", query="anything")]),
+            reflection(text="Final reflection after retry"),
+        ])
+        agent = self.make_agent(model, FakeEnvironment(["cleared"]), format_retries=1)
+        self.assertEqual(agent.run(), "cleared")
+        resps = self.events(agent, "model_response")
+        self.assertEqual([r["status"] for r in resps], ["accepted", "accepted", "accepted", "invalid", "accepted"])
+        reqs = self.events(agent, "model_request")
+        self.assertTrue(reqs[3]["user_data"]["final_reflection_round"])
+        self.assertIn("format_error", reqs[4]["user_data"])
 
 
 if __name__ == "__main__":

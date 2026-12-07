@@ -8,7 +8,7 @@ Return ONLY a single-line compact JSON object (no newlines or extra whitespace) 
 - `recent_actions` rows are `[start_frame, buttons, requested_frames, executed_frames, outcome]`.
 - `held_buttons` lists the buttons still held down from your previous action (`[]` at frame 0 or after a release), and `held_frames` gives how many consecutive frames each held button has stayed continuously pressed.
 - `outcome` gives the current attempt status.
-- `memory` holds your own saved `working`, `episodic`, and `semantic` notes (read-only during decisions). Treat `memory.working` as your active immediate plan—when it directs you to change pace, try an untested button, or probe an object, follow it instead of repeating an old habit.
+- `memory` holds your active `goals`, curated `active_context` notes (pinned rules, skills, or clues for the current situation), and `working` (your immediate tactical plan). Read-only during decisions—follow `memory.working` and `memory.goals` instead of repeating an old habit.
 
 ## Output
 Choose simultaneous controller buttons and hold duration:

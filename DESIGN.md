@@ -32,15 +32,16 @@ Every so often, the harness asks the model to pause and reflect instead of picki
 
 During reflection, the model gets up to 3 trailing screenshots (`t-24`, `t-12`, and `t`) plus up to 2 high-change keyframes retained from earlier in the current segment, a compressed log of all actions from frame 0 of the current attempt (`attempt_actions`), and non-privileged history from earlier attempts (`attempt_history`, including past survival frame counts and cumulative `button_counts` so it can notice underused buttons).
 
-The model maintains three layers of notes:
+The model maintains a four-part structured memory backed by `MemoryStore` (`JsonMemoryStore` in `memory.py`, SQLite-ready):
 
 | Layer | Purpose | How it is stored |
 | --- | --- | --- |
-| `working` | Short scratchpad for the current experiment | Kept in memory for the current run (`null` keeps it, `""` clears it, text replaces it; up to 480 chars) |
-| `episodic` | What happened in specific attempts | Saved to JSON as up to 12 `{id, text}` notes (360 chars max each) |
-| `semantic` | General rules the model thinks it has learned | Saved to JSON as up to 12 `{id, text}` notes (360 chars max each) |
+| `working` + `goals` | Active tactical scratchpad & hierarchical goals | `working` is session-only (<= 480 chars); `goals` (`g1..`, up to 6) persist in JSON |
+| `knowledge` | World facts, map links, item/entity rules, unresolved clues | Saved as structured `{id, title, text, tags, status, evidence_ids}` entries |
+| `skills` | Verified reusable multi-step control procedures | Saved as structured `{id, title, text, tags, status, evidence_ids}` entries |
+| `episodes` | Compressed timeline of notable attempt events | Saved as structured `{id, title, text, tags, status, evidence_ids}` entries |
 
-Long-term notes (`episodic` and `semantic`) are updated incrementally with `add`, `update`, and `remove` operations so a single reflection cannot accidentally wipe out everything learned in earlier attempts. Updating an existing note refreshes it to the end of its layer (LRU-style) so frequently verified core rules are protected from capacity eviction.
+During slow-loop reflection (up to 3 rounds), the model maintains memory and retrieves distant clues via six tools (`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, `pin_context`), following `evidence_ids` back to source episodes when checking or revising rules. Fast `decision` calls stay tool-free and receive only `goals`, up to 5 pinned `active_context` entries, and `working`.
 
 ## Logs and evaluation
 
