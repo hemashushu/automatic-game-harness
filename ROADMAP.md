@@ -30,18 +30,27 @@ Long-horizon games (such as classic RPGs) feature hour-scale causal gaps—an it
 
 ### Four-Layer Game-Agnostic Memory Model
 1. **`working` + hierarchical `goals`**: Current location/situation plus an active goal stack (`main_goal -> sub_goal -> current_step`), kept small and always present in the fast loop.
-2. **`knowledge`**: Structured world-fact store (`{id, type, title, tags, text}`) covering map connections, NPC clues, item effects, entity behaviors, and unresolved leads (`tags: ["unresolved"]`).
-3. **`skills`**: Verified reusable multi-step procedures (`{id, name, trigger, steps, verified}`).
+2. **`knowledge`**: Structured world-fact store (`{id, type, title, tags, text, status, evidence_ids}`) covering map connections, NPC clues, item effects, entity behaviors, and unresolved leads (`tags: ["unresolved"]`).
+3. **`skills`**: Verified reusable multi-step procedures (`{id, name, trigger, steps, status, evidence_ids}`).
 4. **`episodes`**: Compressed timeline of notable past events and transitions.
+
+### Mental-State-Driven Principles (Inspired by MindMem, arXiv:2611.16223)
+- **Source-linked knowledge & skills (`evidence_ids`, `status`)**: Every `knowledge` and `skill` entry carries `status` (`"hypothesis" | "verified"`) and `evidence_ids` pointing back to the supporting `episodes`. Instead of relying solely on fuzzy keyword matching, the slow loop can follow source links via `memory_get` to inspect how a distant clue or route was originally observed, and falsify or revise superstitious rules when outcomes contradict their original evidence.
+- **Bridging the knowing-vs.-using gap (state-to-intention translation)**: Organize persistent state across three game-agnostic dimensions—**self** (verified controls, abilities, current form/resources), **world** (entity behaviors, map links, interactive mechanics), and **progress/unresolved** (active goals and suspended clues). Rather than dumping raw facts into `decision`, the slow-loop reasoner translates relevant state and evidence into concrete active intentions (`goals`, `working`, and `active_context` via `pin_context`) so the fast loop acts on them directly.
 
 ### Dual-Speed Tool Architecture
 - **Fast loop (`decision`, thinking disabled)**: Tool-free and KV-cache-friendly. Receives only `working`, `goals`, and a small pinned `active_context` slot so per-step latency stays low.
 - **Slow loop (`reflection` / `planning`, thinking enabled)**: Triggered by scene changes, surprises, stalls, or periodic checkpoints, and equipped with a minimal orthogonal toolset:
   - `memory_search(query, category=None, tags=None, limit=5)` (lightweight keyword/BM25 + tag retrieval returning compact summaries)
-  - `memory_get(ids)` (on-demand full entry fetch)
-  - `memory_upsert(category, title, content, tags, id=None)` / `memory_delete(id)` (incremental long-term maintenance replacing whole-patch JSON outputs)
+  - `memory_get(ids)` (on-demand full entry fetch, including following `evidence_ids` back to source episodes)
+  - `memory_upsert(category, title, content, tags, status="hypothesis", evidence_ids=None, id=None)` / `memory_delete(id)` (incremental long-term maintenance replacing whole-patch JSON outputs)
   - `goal_update(goals)` (maintaining active goals and suspended clues)
   - `pin_context(ids)` (promoting the 3–5 most relevant knowledge/skill entries into `active_context` for the fast decision loop)
+
+### Storage Strategy (`MemoryStore` Abstraction)
+- **Backend-agnostic interface**: Define a clean `MemoryStore` interface (`search`, `get`, `upsert`, `delete`, `update_goals`, `pin_context`) decoupled from the serialization backend.
+- **JSON first (`JsonMemoryStore`)**: Start with an atomic, human-inspectable, git-diffable JSON store backed by fast in-memory BM25/keyword + tag search while the Phase 3 schema and tools stabilize.
+- **Drop-in SQLite migration (`SqliteMemoryStore`)**: Once schemas stabilize or knowledge grows to thousands of entries, add a zero-dependency `sqlite3` + `FTS5` backend implementing the same `MemoryStore` interface without changing agent logic, tools, or prompts.
 
 ## 5. Exploration Incentives (Avoiding Pure Any% Tunnel Vision)
 
@@ -54,4 +63,4 @@ When an LLM already recognizes a famous game from pretraining, a tool-free fast 
 
 1. **Phase 1 (Completed)**: Stabilize baseline control and JSON resilience (`MAX_HOLD_FRAMES = 24`, native screenshots, `held_buttons`, split prompts, tolerant JSON parsing/clipping, non-fatal reflection fallback).
 2. **Phase 2 (Completed)**: Add pure-visual `surprise_reflection` triggers, keyframe sampling across the reflection interval, LRU refresh on memory `update`, adaptive slow-thinking on stalled/high-risk decisions, and explicit exploration sub-goals (`MAX_NOTES = 12`).
-3. **Phase 3 (Next)**: Upgrade `memory.py` into a searchable `knowledge` / `skills` / `episodes` + `goals` store with slow-loop tools (`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, `pin_context`), and validate on an RPG environment.
+3. **Phase 3 (Next)**: Upgrade `memory.py` into a `MemoryStore`-backed (JSON-first, SQLite-ready) searchable `knowledge` / `skills` / `episodes` + `goals` store with source-linked `evidence_ids`, `status` tracking, and slow-loop tools (`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, `pin_context`), and validate on an RPG environment.
