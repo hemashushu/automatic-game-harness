@@ -22,7 +22,7 @@ from game_harness.memory import MAX_TOOL_CALLS_PER_ROUND, Memory, MemoryStore
 from game_harness.model import ModelClient, Reply
 from game_harness.observation import Observation, encode_scene_signature, scene_signature_similarity
 from game_harness.recorder import Recorder
-from cli import json_object_arg, parse_args
+from cli import is_local_base_url, json_object_arg, parse_args
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS = {
@@ -56,6 +56,8 @@ class FakeModel:
         result = next(self.replies)
         if isinstance(result, Exception):
             raise result
+        if isinstance(result, Reply):
+            return result
         if isinstance(result, str):
             return Reply(result)
         return Reply(json.dumps(result))
@@ -816,11 +818,11 @@ class HarnessTest(unittest.TestCase):
                 self.executed.append(buttons)
                 return np.full((8, 8, 3), 100, dtype=np.uint8), next(self.outcomes)
 
-        # Two stalled non-release actions trigger visual_stall on decision 3; empty content triggers fallback.
-        env = StaticEnv(["in_progress", "in_progress", "cleared"])
+        # Two stalled non-release actions (>= 8 frames total) trigger visual_stall on decision 3; empty content triggers fallback.
+        env = StaticEnv(["in_progress"] * 8 + ["cleared"])
         model = FakeModel([
-            decision(["right"], 1),
-            decision(["right"], 1),
+            decision(["right"], 4),
+            decision(["right"], 4),
             "",  # Adaptive call runs out of tokens / returns empty -> fallback to fast base extra_body
             decision(["right"], 1),
             reflection(),
@@ -870,8 +872,8 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(att3_reqs[0]["max_tokens"], 3072)
 
         # Disabled via adaptive_thinking=False
-        env3 = StaticEnv(["in_progress", "in_progress", "cleared"])
-        model3 = FakeModel([decision(["right"], 1), decision(["right"], 1), decision(["right"], 1), reflection()])
+        env3 = StaticEnv(["in_progress"] * 8 + ["cleared"])
+        model3 = FakeModel([decision(["right"], 4), decision(["right"], 4), decision(["right"], 1), reflection()])
         agent3 = self.make_agent(
             model3,
             env3,
@@ -1096,12 +1098,12 @@ class HarnessTest(unittest.TestCase):
                 return np.full((8, 8, 3), 100, dtype=np.uint8), next(self.outcomes)
 
         # Consecutive stalled actions:
-        # d1 (dec=0, fast), d2 (dec=1, fast, consecutive_stalls reaches 2),
+        # d1 (dec=0, 4f, fast), d2 (dec=1, 4f, fast, consecutive_stalls=2, stall_frames=8),
         # d3 (dec=2, visual_stall -> adaptive fallback sets _last_adaptive_decision = 3),
         # d4 (dec=3, 3-3=0 < 2 -> fast),
         # d5 (dec=4, 4-3=1 < 2 -> fast),
         # d6 (dec=5, 5-3=2 >= VISUAL_STALL_COOLDOWN -> adaptive visual_stall again!).
-        env = StaticEnv(["in_progress", "in_progress", "in_progress", "in_progress", "in_progress", "cleared"])
+        env = StaticEnv(["in_progress"] * 11 + ["cleared"])
         flat_upsert = {
             "name": "memory_upsert",
             "category": "episodes",
@@ -1117,8 +1119,8 @@ class HarnessTest(unittest.TestCase):
             "arguments": json.dumps({"ids": ["e1"]}),
         }
         model = FakeModel([
-            decision(["right"], 1),
-            decision(["right"], 1),
+            decision(["right"], 4),
+            decision(["right"], 4),
             "",  # d3 adaptive fails empty -> fallback to fast decision
             decision(["right"], 1),
             decision(["right"], 1),  # d4 within stall cooldown -> fast
@@ -1296,6 +1298,410 @@ class HarnessTest(unittest.TestCase):
         # Attempt 3 reflection (reqs[5]) receives scene_matches containing k1 (and NOT contradicted k2).
         att3_ref_mem = reqs[5]["user_data"]["memory"]
         self.assertEqual([m["id"] for m in att3_ref_mem["scene_matches"]], ["k1"])
+
+    def test_model_client_extracts_finish_reason_and_reasoning_content(self):
+        client = ModelClient("http://localhost:8080", "test", 1)
+        self.addCleanup(client.close)
+
+        cases = [
+            (
+                {"choices": [{"finish_reason": "length", "message": {"content": "", "reasoning_content": "still thinking"}}]},
+                Reply("", raw_http="{}", finish_reason="length", reasoning_content="still thinking"),
+            ),
+            (
+                {"choices": [{"finish_reason": "length", "message": {"content": None, "reasoning_content": "null content"}}]},
+                Reply(None, raw_http="{}", finish_reason="length", reasoning_content="null content"),
+            ),
+            (
+                {"choices": [{"finish_reason": "stop", "message": {"content": "ok", "reasoning": "fallback field"}}]},
+                Reply("ok", raw_http="{}", finish_reason="stop", reasoning_content="fallback field"),
+            ),
+        ]
+        for payload, expected in cases:
+            mock_response = MagicMock(ok=True, text="{}")
+            mock_response.json.return_value = payload
+            with patch.object(client.session, "post", return_value=mock_response):
+                self.assertEqual(client.request({"a": 1}), expected)
+
+    def test_decision_max_tokens_cli_and_explicit_thinking_baseline(self):
+        self.assertEqual(parse_args([]).decision_max_tokens, 768)
+        self.assertEqual(parse_args(["--decision-max-tokens", "2048"]).decision_max_tokens, 2048)
+        with self.assertRaises(SystemExit):
+            parse_args(["--decision-max-tokens", "0"])
+
+        custom_model = FakeModel([decision(["right"], 1), reflection()])
+        custom_agent = self.make_agent(
+            custom_model,
+            FakeEnvironment(["cleared"]),
+            decision_max_tokens=2048,
+        )
+        self.assertEqual(custom_agent.run(), "cleared")
+        self.assertEqual(custom_model.bodies[0]["max_tokens"], 2048)
+
+        thinking_model = FakeModel([decision(["right"], 1), reflection()])
+        thinking_agent = self.make_agent(
+            thinking_model,
+            FakeEnvironment(["cleared"]),
+            extra_body={"thinking": {"type": "enabled"}},
+        )
+        self.assertEqual(thinking_agent.run(), "cleared")
+        self.assertEqual(thinking_model.bodies[0]["max_tokens"], 3072)
+
+    def test_reasoning_detection_raises_decision_token_floor_across_attempts(self):
+        env = FakeEnvironment(["failed", "cleared"])
+        model = FakeModel([
+            Reply(json.dumps(decision(["right"], 1)), finish_reason="stop", reasoning_content="short thought"),
+            reflection(),
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(model, env, reflect_every=10)
+        buf = StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(agent.run(), "cleared")
+        self.assertIn("reasoning output detected; raising decision max_tokens to 3072", buf.getvalue())
+        self.assertEqual(model.bodies[0]["max_tokens"], 768)
+        self.assertEqual(model.bodies[2]["max_tokens"], 3072)
+
+    def test_length_truncation_escalation_for_decision_and_reflection(self):
+        env = FakeEnvironment(["in_progress", "cleared"])
+        model = FakeModel([
+            Reply("", finish_reason="length", reasoning_content="cut at 768"),
+            Reply("", finish_reason="length", reasoning_content="cut at 3072"),
+            Reply(json.dumps(decision(["right"], 1)), finish_reason="stop", reasoning_content="ok at 6144"),
+            decision(["right"], 1),
+            Reply("", finish_reason="length", reasoning_content="reflection cut at 8192"),
+            Reply(json.dumps(reflection("Recovered after escalation")), finish_reason="stop"),
+        ])
+        agent = self.make_agent(model, env, reflect_every=10, format_retries=2)
+        self.assertEqual(agent.run(), "cleared")
+
+        reqs = self.events(agent, "model_request")
+        self.assertEqual([r["max_tokens"] for r in reqs], [768, 3072, 6144, 3072, 8192, 16384])
+        self.assertIn("finish_reason=length", reqs[1]["user_data"]["format_error"])
+        self.assertIn("finish_reason=length", reqs[2]["user_data"]["format_error"])
+        self.assertIn("finish_reason=length", reqs[5]["user_data"]["format_error"])
+
+        resps = self.events(agent, "model_response")
+        self.assertEqual([r["finish_reason"] for r in resps], ["length", "length", "stop", None, "length", "stop"])
+
+    def test_adaptive_thinking_truncation_falls_back_without_raising_floor(self):
+        class StaticEnv(FakeEnvironment):
+            def reset(self):
+                self.resets += 1
+                self.position = 40
+                return np.full((8, 8, 3), 100, dtype=np.uint8)
+
+            def step(self, buttons):
+                self.executed.append(buttons)
+                return np.full((8, 8, 3), 100, dtype=np.uint8), next(self.outcomes)
+
+        env = StaticEnv(["in_progress"] * 9 + ["cleared"])
+        model = FakeModel([
+            decision(["right"], 4),
+            decision(["right"], 4),
+            Reply("", finish_reason="length", reasoning_content="adaptive truncated"),
+            decision(["right"], 1),
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(
+            model,
+            env,
+            reflect_every=10,
+            format_retries=1,
+            extra_body={"thinking": {"type": "disabled"}},
+            reflection_extra_body={"thinking": {"type": "enabled"}},
+        )
+        self.assertEqual(agent.run(), "cleared")
+        reqs = [r for r in self.events(agent, "model_request") if r["user_data"]["event"] == "decision"]
+        self.assertEqual(reqs[2]["adaptive_reason"], "visual_stall")
+        self.assertEqual(reqs[2]["max_tokens"], 3072)
+        self.assertIsNone(reqs[3]["adaptive_reason"])
+        self.assertEqual(reqs[3]["max_tokens"], 768)
+        self.assertEqual(reqs[4]["max_tokens"], 768)
+        self.assertEqual(agent._decision_token_floor, 0)
+
+    def test_parse_json_object_strips_think_block_with_embedded_braces(self):
+        env = FakeEnvironment(["in_progress", "cleared"])
+        raw = '<think>Consider {"buttons":["left"],"frames":99} as bad.</think>\n{"buttons":["right"],"frames":2}'
+        agent = self.make_agent(FakeModel([raw, reflection()]), env)
+        self.assertEqual(agent.run(), "cleared")
+        self.assertEqual(env.executed, [("right",), ("right",)])
+
+    def test_local_endpoint_defaults_disable_decision_and_enable_reflection_thinking(self):
+        for local_url in (
+            "http://localhost:8888/",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8888/",
+            "http://192.168.1.10:8888/",
+            "http://gpu-box.local:8888",
+        ):
+            with self.subTest(local_url=local_url):
+                self.assertTrue(is_local_base_url(local_url))
+
+        for remote_url in (
+            "https://api.deepseek.com",
+            "https://api.openai.com/v1",
+            "http://8.8.8.8:8080",
+        ):
+            with self.subTest(remote_url=remote_url):
+                self.assertFalse(is_local_base_url(remote_url))
+
+        local_args = parse_args(["--base-url", "http://localhost:8888/"])
+        self.assertEqual(local_args.extra_body, {"chat_template_kwargs": {"enable_thinking": False}})
+        self.assertEqual(local_args.reflection_extra_body, {"chat_template_kwargs": {"enable_thinking": True}})
+        self.assertTrue(local_args.adaptive_thinking)
+
+        local_opt_out = parse_args(["--base-url", "http://localhost:8888/", "--no-adaptive-thinking"])
+        self.assertFalse(local_opt_out.adaptive_thinking)
+
+        remote_args = parse_args(["--base-url", "https://api.deepseek.com"])
+        self.assertIsNone(remote_args.extra_body)
+        self.assertIsNone(remote_args.reflection_extra_body)
+        self.assertTrue(remote_args.adaptive_thinking)
+
+        opt_out_args = parse_args(["--base-url", "http://localhost:8888/", "--extra-body", "{}"])
+        self.assertEqual(opt_out_args.extra_body, {})
+        self.assertIsNone(opt_out_args.reflection_extra_body)
+        self.assertTrue(opt_out_args.adaptive_thinking)
+
+        custom_args = parse_args([
+            "--base-url", "http://localhost:8888/",
+            "--extra-body", '{"seed": 7}',
+            "--reflection-extra-body", '{"thinking": {"type": "enabled"}}',
+        ])
+        self.assertEqual(custom_args.extra_body, {"seed": 7})
+        self.assertEqual(custom_args.reflection_extra_body, {"thinking": {"type": "enabled"}})
+        self.assertTrue(custom_args.adaptive_thinking)
+
+        model = FakeModel([decision(["right"], 1), reflection()])
+        recorder = Recorder(self.temp / "local_runs", PROMPTS, {})
+        self.addCleanup(recorder.log.close)
+        agent = Agent(
+            FakeEnvironment(["cleared"]),
+            model,
+            Memory(self.memory_file),
+            recorder,
+            PROMPTS,
+            local_args,
+        )
+        self.assertEqual(agent.run(), "cleared")
+        self.assertEqual(model.bodies[0]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(model.bodies[0]["max_tokens"], 768)
+        self.assertEqual(model.bodies[1]["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual(model.bodies[1]["max_tokens"], 8192)
+
+    def test_visual_stall_ignores_short_taps_and_normal_sprite_motion(self):
+        class MotionThenStallEnv(FakeEnvironment):
+            def __init__(self, frames, outcomes):
+                super().__init__(outcomes)
+                self.frames = list(frames)
+                self.idx = 0
+
+            def reset(self):
+                self.resets += 1
+                self.position = 40
+                self.idx = 0
+                return self.frames[0]
+
+            def step(self, buttons):
+                self.executed.append(buttons)
+                self.idx += 1
+                return self.frames[self.idx], next(self.outcomes)
+
+        base = np.full((24, 32, 3), 100, dtype=np.uint8)
+        # Small sprite patch change (~0.0025 pixel_delta, like pre-scroll Mario walking).
+        moved1 = base.copy()
+        moved1[0:4, 0:6, 0] = 160
+        moved2 = base.copy()
+        moved2[0:4, 6:12, 0] = 160
+        # Script:
+        # d1 (1f static) -> d2 (1f static: 2 stalls but only 2f < 8) ->
+        # d3 (24f sprite motion: pixel_delta ~0.002 -> resets stall) ->
+        # d4 (24f sprite motion: pixel_delta ~0.004 -> no stall) ->
+        # d5 (4f static) -> d6 (4f static: 2 stalls and 8f >= 8 -> triggers visual_stall on d7).
+        frames = [
+            base,
+            base,
+            base,
+            *([moved1] * 24),
+            *([moved2] * 24),
+            *([moved2] * 4),
+            *([moved2] * 4),
+            moved2,
+        ]
+        outcomes = ["in_progress"] * (len(frames) - 2) + ["cleared"]
+        model = FakeModel([
+            decision(["right"], 1),
+            decision(["right"], 1),
+            decision(["right"], 24),
+            decision(["right"], 24),
+            decision(["right"], 4),
+            decision(["right"], 4),
+            decision(["right"], 1),
+            reflection(),
+        ])
+        agent = self.make_agent(
+            model,
+            MotionThenStallEnv(frames, outcomes),
+            reflect_every=20,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            reflection_extra_body={"chat_template_kwargs": {"enable_thinking": True}},
+            adaptive_thinking=True,
+        )
+        self.assertEqual(agent.run(), "cleared")
+        dec_reqs = [r for r in self.events(agent, "model_request") if r["user_data"]["event"] == "decision"]
+        self.assertEqual(
+            [r["adaptive_reason"] for r in dec_reqs],
+            [None, None, None, None, None, None, "visual_stall"],
+        )
+
+    def test_title_deduplication_contradicted_unpin_and_lru_pin_rotation(self):
+        mem = Memory(self.memory_file, reset=True)
+        scene = np.zeros((24, 32, 3), dtype=np.uint8)
+        scene[:, :16, 0] = 200
+        scene[4:16, 16:, 1] = 180
+        sig = encode_scene_signature(scene)
+
+        # 1. Normalized title deduplication updates knowledge/skills in place without ID, while episodes stay distinct.
+        e1 = mem.upsert("episodes", "Landing Obs 1", "Observed pipe landing.")
+        e2 = mem.upsert("episodes", "Landing Obs 2", "Verified release-then-tap.")
+        k1 = mem.upsert(
+            "knowledge",
+            "Short Platform Landing",
+            "Stop on pipe edge.",
+            status="hypothesis",
+            evidence_ids=[e1["id"]],
+            scene_sigs=[sig],
+        )
+        k1_dup = mem.upsert(
+            "knowledge",
+            "  short   platform landing ",
+            "Release 'a' and tap again immediately upon landing.",
+            status="verified",
+            evidence_ids=[e2["id"]],
+        )
+        self.assertEqual(k1_dup["action"], "updated")
+        self.assertEqual(k1_dup["id"], k1["id"])
+        self.assertEqual(len(mem.snapshot()["knowledge"]), 1)
+        self.assertEqual(mem.snapshot()["knowledge"][0]["status"], "verified")
+        self.assertEqual(mem.snapshot()["knowledge"][0]["evidence_ids"], [e1["id"], e2["id"]])
+
+        s1 = mem.upsert("skills", "Gap Jump", "Hold right before jumping.", status="hypothesis")
+        s1_dup = mem.upsert("skills", "gap  jump", "Hold right to build speed, then tap 'a'.", status="verified")
+        self.assertEqual(s1_dup["action"], "updated")
+        self.assertEqual(s1_dup["id"], s1["id"])
+        self.assertEqual(len(mem.snapshot()["skills"]), 1)
+
+        ep_a = mem.upsert("episodes", "Same Attempt Title", "First failure note.")
+        ep_b = mem.upsert("episodes", "Same Attempt Title", "Second failure note.")
+        self.assertEqual(ep_b["action"], "added")
+        self.assertNotEqual(ep_a["id"], ep_b["id"])
+        self.assertEqual(len(mem.snapshot()["episodes"]), 4)
+
+        # 2. Contradicted entries are never auto-pinned and unpin when invalidated (even across reload).
+        c_new = mem.upsert("knowledge", "Bad Myth", "Standing still beats enemies.", status="contradicted")
+        self.assertNotIn(c_new["id"], mem.snapshot()["pinned_ids"])
+        # Manually persist a contradicted pinned ID on disk to test _load_v3 filtering too.
+        raw_saved = json.loads(self.memory_file.read_text(encoding="utf-8"))
+        raw_saved["pinned_ids"].append(c_new["id"])
+        self.memory_file.write_text(json.dumps(raw_saved), encoding="utf-8")
+        reloaded = Memory(self.memory_file)
+        self.assertNotIn(c_new["id"], reloaded.snapshot()["pinned_ids"])
+
+        # Marking an existing pinned entry contradicted unpins it.
+        reloaded.upsert("skills", "gap jump", "Hold right to build speed, then tap 'a'.", status="contradicted")
+        self.assertNotIn(s1["id"], reloaded.snapshot()["pinned_ids"])
+
+        # 3. Full MAX_PINNED=5 LRU rotation:
+        # Currently pinned: [k1 (verified)]. Add 2 hypotheses + 2 verified -> 5 pinned slots filled:
+        # [k1 (verified), h1 (hyp), h2 (hyp), k3 (verified), k4 (verified)].
+        h1 = reloaded.upsert("knowledge", "Hyp 1", "Hypothesis 1", status="hypothesis")
+        h2 = reloaded.upsert("knowledge", "Hyp 2", "Hypothesis 2", status="hypothesis")
+        k3 = reloaded.upsert("knowledge", "Verified 3", "Verified rule 3", status="verified")
+        k4 = reloaded.upsert("knowledge", "Verified 4", "Verified rule 4", status="verified")
+        self.assertEqual(reloaded.snapshot()["pinned_ids"], [k1["id"], h1["id"], h2["id"], k3["id"], k4["id"]])
+
+        # Adding a 6th hypothesis does NOT evict anything.
+        h3 = reloaded.upsert("knowledge", "Hyp 3", "Hypothesis 3", status="hypothesis")
+        self.assertEqual(reloaded.snapshot()["pinned_ids"], [k1["id"], h1["id"], h2["id"], k3["id"], k4["id"]])
+        self.assertNotIn(h3["id"], reloaded.snapshot()["pinned_ids"])
+
+        # Adding a new verified entry evicts oldest hypothesis (h1) first!
+        k5 = reloaded.upsert("knowledge", "Verified 5", "Verified rule 5", status="verified")
+        self.assertEqual(reloaded.snapshot()["pinned_ids"], [k1["id"], h2["id"], k3["id"], k4["id"], k5["id"]])
+
+        # Adding another verified entry evicts remaining hypothesis (h2).
+        s2 = reloaded.upsert("skills", "Skill 2", "Verified skill 2", status="verified")
+        self.assertEqual(reloaded.snapshot()["pinned_ids"], [k1["id"], k3["id"], k4["id"], k5["id"], s2["id"]])
+
+        # Refreshing k1 promotes it to MRU so k3 (oldest unrefreshed verified) is evicted next,
+        # while k3 remains stored and recallable if scene-matched (and k1 stays recallable when unpinned later).
+        reloaded.upsert(
+            "knowledge",
+            "Short Platform Landing",
+            "Release 'a' and tap again immediately upon landing.",
+            status="verified",
+        )
+        self.assertEqual(reloaded.snapshot()["pinned_ids"], [k3["id"], k4["id"], k5["id"], s2["id"], k1["id"]])
+        k6 = reloaded.upsert("knowledge", "Verified 6", "Verified rule 6", status="verified")
+        self.assertEqual(reloaded.snapshot()["pinned_ids"], [k4["id"], k5["id"], s2["id"], k1["id"], k6["id"]])
+        self.assertIn(k3["id"], [e["id"] for e in reloaded.snapshot()["knowledge"]])
+
+        # Evict k1 too by rotating 4 more verified entries, then verify k1 is still recalled by scene!
+        for idx in range(7, 11):
+            reloaded.upsert("knowledge", f"Verified {idx}", f"Verified rule {idx}", status="verified")
+        self.assertNotIn(k1["id"], reloaded.snapshot()["pinned_ids"])
+        recalled_ids = [item["id"] for item in reloaded.recall_by_scene(sig, exclude_ids=reloaded.pinned_ids)]
+        self.assertIn(k1["id"], recalled_ids)
+
+    def test_evidence_ids_validation_and_pruning(self):
+        mem = Memory(self.memory_file, reset=True)
+        e1 = mem.upsert("episodes", "Episode One", "Observed coin block.")
+        e2 = mem.upsert("episodes", "Episode Two", "Observed mushroom pop.")
+
+        # Nonexistent IDs (such as raw frame numbers) are dropped while existing IDs are kept.
+        k1 = mem.upsert(
+            "knowledge",
+            "Block Rule",
+            "Hit question block from below.",
+            evidence_ids=["439", e1["id"], "284", e2["id"]],
+        )
+        self.assertEqual(k1["entry"]["evidence_ids"], [e1["id"], e2["id"]])
+
+        # Updating an entry strips self-references and unknown IDs while preserving valid ones.
+        k1_upd = mem.upsert(
+            "knowledge",
+            "Block Rule",
+            "Hit question block from below to spawn reward.",
+            entry_id=k1["id"],
+            evidence_ids=[k1["id"], "999", e2["id"]],
+        )
+        self.assertEqual(k1_upd["entry"]["evidence_ids"], [e1["id"], e2["id"]])
+
+        # Deleting a referenced episode prunes it from referencing entries' evidence_ids.
+        mem.delete(e1["id"])
+        self.assertEqual(mem.snapshot()["knowledge"][0]["evidence_ids"], [e2["id"]])
+
+        # Category eviction prunes evicted episode IDs from referencing entries.
+        with patch("game_harness.memory.MAX_ENTRIES_PER_CATEGORY", 2):
+            e3 = mem.upsert("episodes", "Episode Three", "Entered pipe.")
+            e4 = mem.upsert("episodes", "Episode Four", "Cleared pit.")
+        remaining_ep_ids = [item["id"] for item in mem.snapshot()["episodes"]]
+        self.assertEqual(remaining_ep_ids, [e3["id"], e4["id"]])
+        self.assertEqual(mem.snapshot()["knowledge"][0]["evidence_ids"], [])
+
+        # Loading v3 JSON with legacy frame numbers and self-references cleans them up on load.
+        raw_saved = json.loads(self.memory_file.read_text(encoding="utf-8"))
+        raw_saved["knowledge"][0]["evidence_ids"] = ["439", k1["id"], e3["id"], "116"]
+        raw_saved["episodes"][0]["evidence_ids"] = [e3["id"], "79"]
+        self.memory_file.write_text(json.dumps(raw_saved), encoding="utf-8")
+
+        reloaded = Memory(self.memory_file)
+        snap = reloaded.snapshot()
+        self.assertEqual(snap["knowledge"][0]["evidence_ids"], [e3["id"]])
+        self.assertEqual(snap["episodes"][0]["evidence_ids"], [])
 
 
 if __name__ == "__main__":

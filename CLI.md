@@ -58,7 +58,7 @@ uv run --locked --python 3.13 cli.py --observation-frames 2 --image-size 192x192
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--max-attempts N` | Unlimited | Stop after running at most `N` attempts. |
+| `--max-attempts N` | 99 | Stop after running at most `N` attempts. |
 | `--max-decisions N` | Unlimited | Stop after `N` accepted action decisions across all attempts. |
 | `--reflect-every N` | `20` | Trigger a `periodic_reflection` every `N` accepted actions within an attempt. |
 | `--format-retries N` | `2` | Retry up to `N` extra times when the model returns invalid JSON or illegal values. |
@@ -77,8 +77,9 @@ The target endpoint must be an OpenAI-compatible Chat Completions API that accep
 | `--timeout SECONDS` | `120` | HTTP read timeout in seconds (connection timeout is fixed at 5 seconds). |
 | `--temperature NUMBER` | `0.5` | Sampling temperature from `0` to `2`. |
 | `--response-format {json_schema,json_object,none}` | `json_schema` | Structured output mode. Use `json_object` for APIs (like DeepSeek) that do not support `json_schema`. |
-| `--extra-body JSON` | Unset | Extra JSON object merged into every request body (for example, `'{"thinking":{"type":"disabled"}}'`). |
-| `--reflection-extra-body JSON` | Unset | Extra JSON object merged into reflection requests only (overrides `--extra-body` keys). |
+| `--extra-body JSON` | Unset (local: `enable_thinking: false`) | Extra JSON object merged into every request body (for example, `'{"thinking":{"type":"disabled"}}'`). When both `--extra-body` and `--reflection-extra-body` are omitted and `--base-url` targets a local/LAN host, defaults to `{"chat_template_kwargs":{"enable_thinking":false}}`; pass `'{}'` to leave server defaults unchanged. |
+| `--reflection-extra-body JSON` | Unset (local: `enable_thinking: true`) | Extra JSON object merged into reflection requests only (overrides `--extra-body` keys). When both `--extra-body` and `--reflection-extra-body` are omitted on a local/LAN `--base-url`, defaults to `{"chat_template_kwargs":{"enable_thinking":true}}`. |
+| `--decision-max-tokens N` | `768` | `max_tokens` budget for decision requests (auto-raised to `3072` when reasoning output or `finish_reason="length"` truncation is detected). |
 | `--reflection-max-tokens N` | `8192` | `max_tokens` budget for reflection requests (increase if thinking mode truncates output). |
 | `--adaptive-thinking` / `--no-adaptive-thinking` | Enabled | Temporarily apply `--reflection-extra-body` on stalled, post-surprise, or recurring failure-zone decisions (capped at `3072` `max_tokens`). |
 

@@ -41,13 +41,12 @@ By default, the agent opens a live game window, sends three native-resolution sc
 
 ### Local API
 
-Connect to a local OpenAI-compatible server on port `8888`:
+Connect to a local OpenAI-compatible server (such as `llama-server`) on port `8888`:
 
 ```bash
 LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
   --base-url http://localhost:8888/ \
-  --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL \
-  --reset-memory
+  --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL
 ```
 
 ### Remote API (DeepSeek)
@@ -60,10 +59,7 @@ LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 cli.py \
   --model deepseek-flash \
   --response-format json_object \
   --extra-body '{"thinking":{"type":"disabled"}}' \
-  --reflection-extra-body '{"thinking":{"type":"enabled"}}' \
-  --memory-file memory/deepseek-flash.json \
-  --reset-memory \
-  --max-attempts 15
+  --reflection-extra-body '{"thinking":{"type":"enabled"}}'
 ```
 
 ### Headless experiment
@@ -73,9 +69,11 @@ Run without a game window using fixed budgets and an isolated memory file:
 ```bash
 LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
   --base-url http://localhost:8888/ \
-  --model unsloth/Qwen3.5-9B-GGUF:Q6_K \
+  --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL \
   --display none --max-attempts 10 --max-decisions 500 \
-  --memory-file memory/trial-a.json --reset-memory --runs-dir runs/trial-a
+  --memory-file memory/trial-a.json \
+  --reset-memory \
+  --runs-dir runs/trial-a
 ```
 
 ## Outputs

@@ -118,6 +118,10 @@ def _derive_title(text):
     return clip_text(first_line, min(TITLE_LIMIT, 60))
 
 
+def _normalize_title_key(title):
+    return " ".join(title.strip().lower().split())
+
+
 def _normalize_text(value, field_name):
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string")
@@ -541,6 +545,18 @@ class JsonMemoryStore(MemoryStore):
         raw_goals = data.get("goals", [])
         if not isinstance(raw_goals, list):
             raise ValueError("Persistent memory goals must be a list")
+        all_ids = {
+            entry["id"]
+            for cat in CATEGORIES
+            for entry in self.entries[cat]
+        }
+        for cat in CATEGORIES:
+            for entry in self.entries[cat]:
+                if entry["evidence_ids"]:
+                    entry["evidence_ids"] = [
+                        eid for eid in entry["evidence_ids"]
+                        if eid in all_ids and eid != entry["id"]
+                    ]
         seen_goal_ids = set()
         next_goal_num = 1
         validated_goals = []
@@ -552,7 +568,12 @@ class JsonMemoryStore(MemoryStore):
         raw_pinned = data.get("pinned_ids", [])
         if not isinstance(raw_pinned, list) or any(not isinstance(i, str) for i in raw_pinned):
             raise ValueError("Persistent memory pinned_ids must be a list of strings")
-        valid_ids = {entry["id"] for cat in CATEGORIES for entry in self.entries[cat]}
+        valid_ids = {
+            entry["id"]
+            for cat in CATEGORIES
+            for entry in self.entries[cat]
+            if entry["status"] != "contradicted"
+        }
         self.pinned_ids = [
             nid for nid in dict.fromkeys(i.strip() for i in raw_pinned if i.strip())
             if nid in valid_ids
@@ -604,6 +625,16 @@ class JsonMemoryStore(MemoryStore):
             for entry in self.entries[category]:
                 index[entry["id"]] = entry
         return index
+
+    def _prune_evidence_ids(self, removed_ids):
+        if not removed_ids:
+            return
+        for category in CATEGORIES:
+            for entry in self.entries[category]:
+                if entry["evidence_ids"]:
+                    entry["evidence_ids"] = [
+                        eid for eid in entry["evidence_ids"] if eid not in removed_ids
+                    ]
 
     def _pinned_entries(self):
         index = self._entry_index()
@@ -701,10 +732,11 @@ class JsonMemoryStore(MemoryStore):
         if category not in CATEGORIES:
             raise ValueError(f"category must be one of: {', '.join(CATEGORIES)}")
         norm_text = _normalize_text(text, "text")
+        explicit_title = bool((title or "").strip())
         norm_title = clip_text((title or "").strip(), TITLE_LIMIT) or _derive_title(norm_text)
         norm_tags = _normalize_tags(tags)
         norm_status = _normalize_status(status, category)
-        norm_evidence = _normalize_evidence_ids(evidence_ids)
+        raw_evidence = _normalize_evidence_ids(evidence_ids)
         incoming_sigs = _normalize_scene_sigs(scene_sigs)
 
         cat_list = self.entries[category]
@@ -719,15 +751,34 @@ class JsonMemoryStore(MemoryStore):
                 if item["text"] == norm_text:
                     target = item
                     break
+        if target is None and explicit_title and category in ("knowledge", "skills"):
+            title_key = _normalize_title_key(norm_title)
+            for item in reversed(cat_list):
+                if _normalize_title_key(item["title"]) == title_key:
+                    target = item
+                    break
+
+        valid_ids = self._entry_index()
+        self_id = target["id"] if target is not None else None
+        norm_evidence = [
+            eid for eid in raw_evidence
+            if eid in valid_ids and eid != self_id
+        ]
 
         if target is not None:
             target["title"] = norm_title
             target["text"] = norm_text
             target["tags"] = norm_tags or target["tags"]
             target["status"] = norm_status
+            existing_ev = [
+                eid for eid in target["evidence_ids"]
+                if eid in valid_ids and eid != target["id"]
+            ]
             if norm_evidence:
-                merged_ev = list(dict.fromkeys([*target["evidence_ids"], *norm_evidence]))
+                merged_ev = list(dict.fromkeys([*existing_ev, *norm_evidence]))
                 target["evidence_ids"] = merged_ev[:MAX_EVIDENCE_IDS]
+            else:
+                target["evidence_ids"] = existing_ev
             if incoming_sigs:
                 existing_sigs = target.get("scene_sigs", [])
                 if not existing_sigs:
@@ -767,14 +818,31 @@ class JsonMemoryStore(MemoryStore):
                 evicted_ids = {item["id"] for item in evicted}
                 self.entries[category] = cat_list[-MAX_ENTRIES_PER_CATEGORY:]
                 self.pinned_ids = [pid for pid in self.pinned_ids if pid not in evicted_ids]
+                self._prune_evidence_ids(evicted_ids)
             action = "added"
 
-        if (
-            category in ("knowledge", "skills")
-            and entry["id"] not in self.pinned_ids
-            and len(self.pinned_ids) < MAX_PINNED
-        ):
-            self.pinned_ids.append(entry["id"])
+        eid = entry["id"]
+        if entry["status"] == "contradicted":
+            if eid in self.pinned_ids:
+                self.pinned_ids.remove(eid)
+        elif category in ("knowledge", "skills"):
+            if eid in self.pinned_ids:
+                self.pinned_ids.remove(eid)
+                self.pinned_ids.append(eid)
+            elif len(self.pinned_ids) < MAX_PINNED:
+                self.pinned_ids.append(eid)
+            elif entry["status"] == "verified":
+                index = self._entry_index()
+                evict_idx = next(
+                    (
+                        idx
+                        for idx, pid in enumerate(self.pinned_ids)
+                        if index.get(pid, {}).get("status") != "verified"
+                    ),
+                    0,
+                )
+                self.pinned_ids.pop(evict_idx)
+                self.pinned_ids.append(eid)
 
         self.save()
         return {"id": entry["id"], "action": action, "entry": _public_entry(entry)}
@@ -789,6 +857,7 @@ class JsonMemoryStore(MemoryStore):
         if entry_id in self.pinned_ids:
             self.pinned_ids = [pid for pid in self.pinned_ids if pid != entry_id]
         if deleted:
+            self._prune_evidence_ids({entry_id})
             self.save()
         return {"id": entry_id, "deleted": deleted}
 

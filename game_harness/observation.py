@@ -8,7 +8,8 @@ from PIL import Image
 
 SURPRISE_HIST_THRESHOLD = 0.25
 SURPRISE_PIXEL_THRESHOLD = 0.15
-STALL_PIXEL_THRESHOLD = 0.015
+STALL_PIXEL_THRESHOLD = 0.001
+MIN_STALL_FRAMES = 8
 SCENE_SIG_WIDTH = 16
 SCENE_SIG_HEIGHT = 12
 SCENE_SIG_MAX_DX = 3
@@ -98,6 +99,7 @@ class Observation:
         self.last_hist_delta = 0.0
         self.last_pixel_delta = 0.0
         self.consecutive_stalls = 0
+        self.consecutive_stall_frames = 0
 
     def add_frame(self, index, frame):
         if len(self.frames) == self.frames.maxlen:
@@ -111,7 +113,7 @@ class Observation:
             self._last_action_frame = copied
         self.frames.append((index, copied))
 
-    def record_keyframe(self, index, frame, buttons):
+    def record_keyframe(self, index, frame, buttons, executed_frames=1):
         copied = frame.copy()
         if self._last_action_frame is not None:
             hist_delta = frame_hist_delta(self._last_action_frame, copied)
@@ -124,8 +126,10 @@ class Observation:
         self._last_action_frame = copied
         if buttons and pixel_delta < STALL_PIXEL_THRESHOLD:
             self.consecutive_stalls += 1
+            self.consecutive_stall_frames += max(1, int(executed_frames))
         else:
             self.consecutive_stalls = 0
+            self.consecutive_stall_frames = 0
         self.keyframes.append({
             "frame": index,
             "image": copied,

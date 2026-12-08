@@ -13,13 +13,14 @@ from .memory import (
     clip_text,
     working_value,
 )
-from .observation import Observation
+from .observation import MIN_STALL_FRAMES, Observation
 from .recorder import normalize_prompts
 from .reflection import ReflectionSchedule
 
 DEFAULT_DECISION_MAX_TOKENS = 768
 DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS = 3072
 DEFAULT_REFLECTION_MAX_TOKENS = 8192
+MAX_REFLECTION_RETRY_TOKENS = 16384
 ADAPTIVE_THINKING_COOLDOWN = 3
 VISUAL_STALL_COOLDOWN = 2
 DIRECTIONAL_BUTTONS = frozenset({"up", "down", "left", "right"})
@@ -32,6 +33,8 @@ def parse_json_object(text):
     if not isinstance(text, str):
         raise ValueError("expected a text response containing a JSON object")
     stripped = text.strip()
+    if stripped.startswith("<think>") and "</think>" in stripped:
+        stripped = stripped.split("</think>", 1)[1].strip()
     if not stripped:
         raise ValueError("expected a text response containing a JSON object")
     try:
@@ -120,6 +123,7 @@ class Agent:
         self._last_adaptive_decision = -ADAPTIVE_THINKING_COOLDOWN
         self._last_recalled_ids = ()
         self._last_consult_meta = {}
+        self._decision_token_floor = 0
         self.schemas = {
             "decision": object_schema({
                 "buttons": {"type": "array", "items": {"type": "string", "enum": list(environment.buttons)},
@@ -149,6 +153,7 @@ class Agent:
             return "post_surprise"
         if (
             observation.consecutive_stalls >= 2
+            and observation.consecutive_stall_frames >= MIN_STALL_FRAMES
             and (self.decisions - self._last_adaptive_decision) >= VISUAL_STALL_COOLDOWN
         ):
             return "visual_stall"
@@ -224,6 +229,11 @@ class Agent:
             response_format = None
         base_extra_body = dict(getattr(self.args, "extra_body", None) or {})
         reflection_extra_body = dict(getattr(self.args, "reflection_extra_body", None) or {})
+        base_decision_max_tokens = getattr(self.args, "decision_max_tokens", DEFAULT_DECISION_MAX_TOKENS)
+        decision_floor = self._decision_token_floor
+        if detect_thinking_state(base_extra_body) == "on":
+            decision_floor = max(decision_floor, DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS)
+        effective_decision_max_tokens = max(base_decision_max_tokens, decision_floor)
         adaptive_reason = None if reflection else self._adaptive_thinking_reason(observation)
         if reflection:
             extra_body = dict(base_extra_body)
@@ -235,10 +245,10 @@ class Agent:
             adaptive_override = dict(reflection_extra_body)
             adaptive_override.pop("max_tokens", None)
             extra_body.update(adaptive_override)
-            default_max_tokens = DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS
+            default_max_tokens = max(effective_decision_max_tokens, DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS)
         else:
             extra_body = dict(base_extra_body)
-            default_max_tokens = DEFAULT_DECISION_MAX_TOKENS
+            default_max_tokens = effective_decision_max_tokens
         system_prompt = self.prompts[schema_name]
         wait_callback = getattr(self.env, "pump_events", self.env.present) if self.env.visible else None
         total_rounds = MAX_REFLECTION_TOOL_ROUNDS if reflection else 1
@@ -260,10 +270,11 @@ class Agent:
             if is_final_round:
                 data["final_reflection_round"] = True
             last_error = None
+            escalated_max_tokens = None
             for attempt_idx in range(self.args.format_retries + 1):
                 if adaptive_reason is not None and attempt_idx > 0:
                     active_extra_body = dict(base_extra_body)
-                    active_max_tokens = DEFAULT_DECISION_MAX_TOKENS
+                    active_max_tokens = effective_decision_max_tokens
                     active_adaptive_reason = None
                 else:
                     active_extra_body = extra_body
@@ -294,6 +305,8 @@ class Agent:
                     body["response_format"] = response_format
                 if active_extra_body:
                     body.update(active_extra_body)
+                if escalated_max_tokens is not None:
+                    body["max_tokens"] = max(body["max_tokens"], escalated_max_tokens)
                 self.recorder.event(
                     "model_request", call_id=call_id, prompt_sha256=self.recorder.prompt_hashes[schema_name],
                     endpoint=self.model.url, model=self.model.name, user_data=data, user_text=user_text,
@@ -318,6 +331,19 @@ class Agent:
                     self.recorder.event("model_response", call_id=call_id, status="api_error", latency_ms=latency,
                                         error=reply.error, raw_http=reply.raw_http)
                     raise RuntimeError(reply.error)
+
+                if (
+                    not reflection
+                    and active_adaptive_reason is None
+                    and reply.reasoning_content
+                    and detect_thinking_state(active_extra_body) != "off"
+                    and self._decision_token_floor < DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS
+                ):
+                    self._decision_token_floor = DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS
+                    print(
+                        f"  [decision] reasoning output detected; raising decision max_tokens to {self._decision_token_floor}",
+                        flush=True,
+                    )
 
                 try:
                     result = parse_json_object(reply.content)
@@ -357,15 +383,41 @@ class Agent:
                         action = Action.parse(result, self.env.buttons)
                         parsed_result = result
                 except ValueError as exc:
-                    last_error = str(exc)
+                    sent_max_tokens = body["max_tokens"]
+                    if reply.finish_reason == "length":
+                        last_error = (
+                            f"response truncated at max_tokens={sent_max_tokens} (finish_reason=length); "
+                            "keep reasoning brief and return ONLY the JSON object"
+                        )
+                        if reflection:
+                            escalated_max_tokens = min(
+                                max(sent_max_tokens * 2, DEFAULT_REFLECTION_MAX_TOKENS),
+                                MAX_REFLECTION_RETRY_TOKENS,
+                            )
+                        elif active_adaptive_reason is None:
+                            escalated_max_tokens = min(
+                                max(sent_max_tokens * 2, DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS),
+                                DEFAULT_REFLECTION_MAX_TOKENS,
+                            )
+                            if self._decision_token_floor < DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS:
+                                self._decision_token_floor = DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS
+                                print(
+                                    f"  [decision] output truncated at max_tokens={sent_max_tokens}; "
+                                    f"raising decision max_tokens to {self._decision_token_floor}",
+                                    flush=True,
+                                )
+                    else:
+                        last_error = str(exc)
                     self.recorder.event("model_response", call_id=call_id, status="invalid", latency_ms=latency,
-                                        raw_response=reply.content, raw_http=reply.raw_http, error=last_error)
+                                        finish_reason=reply.finish_reason, raw_response=reply.content,
+                                        raw_http=reply.raw_http, error=last_error)
                     data["format_error"] = last_error
                     continue
 
                 data.pop("format_error", None)
                 self.recorder.event("model_response", call_id=call_id, status="accepted", latency_ms=latency,
-                                    raw_response=reply.content, raw_http=reply.raw_http, parsed=parsed_result)
+                                    finish_reason=reply.finish_reason, raw_response=reply.content,
+                                    raw_http=reply.raw_http, parsed=parsed_result)
                 if reflection:
                     tool_results = []
                     mutated = False
@@ -423,7 +475,9 @@ class Agent:
                         "tools": all_tools,
                     }
                     return None, None
-                raise RuntimeError(f"Model returned invalid {schema_name} output after all format retries.")
+                raise RuntimeError(
+                    f"Model returned invalid {schema_name} output after all format retries ({last_error})."
+                )
 
     def run(self):
         while self.args.max_attempts is None or len(self.evaluation.attempts) < self.args.max_attempts:
@@ -464,7 +518,7 @@ class Agent:
                              "selected": action.as_dict(), "executed": actual, "outcome": outcome}
                     observation.add_action(entry)
                     if executed > 0:
-                        observation.record_keyframe(attempt["frames"], frame, action.buttons)
+                        observation.record_keyframe(attempt["frames"], frame, action.buttons, executed)
                     index, png = observation.sample((0,))[0]
                     self.recorder.event("action_result", attempt=attempt["attempt"], **entry,
                                         end_frame=index, image=self.recorder.image(png))

@@ -9,6 +9,8 @@ class Reply:
     content: str | None
     error: str | None = None
     raw_http: str | None = None
+    finish_reason: str | None = None
+    reasoning_content: str | None = None
 
 
 class ModelClient:
@@ -38,12 +40,28 @@ class ModelClient:
             return Reply(None, f"HTTP {response.status_code} from {self.url}", response.text)
         try:
             first = response.json()["choices"][0]
-            content = first["message"]["content"]
-            if not isinstance(content, str):
+            message = first["message"]
+            if not isinstance(message, dict):
+                raise TypeError
+            content = message.get("content")
+            if content is not None and not isinstance(content, str):
                 raise TypeError
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return Reply(None, raw_http=response.text)
-        return Reply(content, raw_http=response.text)
+        finish_reason = first.get("finish_reason")
+        if not isinstance(finish_reason, str):
+            finish_reason = None
+        reasoning = message.get("reasoning_content")
+        if not isinstance(reasoning, str) or not reasoning:
+            reasoning = message.get("reasoning")
+        if not isinstance(reasoning, str) or not reasoning:
+            reasoning = None
+        return Reply(
+            content,
+            raw_http=response.text,
+            finish_reason=finish_reason,
+            reasoning_content=reasoning,
+        )
 
     def request(self, body, on_wait=None):
         if on_wait is None:

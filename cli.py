@@ -1,14 +1,21 @@
 import argparse
 from contextlib import closing
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 import gymnasium as gym
 import requests
 
-from game_harness.agent import Agent, DEFAULT_REFLECTION_MAX_TOKENS, detect_thinking_state
+from game_harness.agent import (
+    Agent,
+    DEFAULT_DECISION_MAX_TOKENS,
+    DEFAULT_REFLECTION_MAX_TOKENS,
+    detect_thinking_state,
+)
 from game_harness.environment import MarioEnvironment
 from game_harness.memory import Memory
 from game_harness.model import ModelClient
@@ -80,6 +87,20 @@ def json_object_arg(value):
     return parsed
 
 
+def is_local_base_url(base_url):
+    """Return True when base_url targets a local or LAN host (e.g. llama-server)."""
+    host = (urlparse(base_url).hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run a visual, model-only game learning experiment.")
     parser.add_argument("--env", default="SuperMarioBros-1-1-v0", help="Gymnasium environment ID")
@@ -91,7 +112,7 @@ def parse_args(argv=None):
     parser.add_argument("--image-size", type=image_size, default=None,
                         help="model input image WxH or native to keep emulator resolution (default: native)")
     parser.add_argument("--max-decisions", type=positive_int, help="total successful action decisions across attempts")
-    parser.add_argument("--max-attempts", type=positive_int, help="stop after this many attempts")
+    parser.add_argument("--max-attempts", type=positive_int, default=99, help="stop after this many attempts")
     parser.add_argument("--reflect-every", type=positive_int, default=20,
                         help="reflect every N actions during an attempt (default: 20)")
     parser.add_argument("--format-retries", type=nonnegative_int, default=2)
@@ -105,14 +126,20 @@ def parse_args(argv=None):
     parser.add_argument("--response-format", choices=("json_schema", "json_object", "none"), default="json_schema",
                         help="Chat Completions response_format mode (default: json_schema)")
     parser.add_argument("--extra-body", type=json_object_arg, default=None,
-                        help="extra JSON object merged into every request body")
+                        help="extra JSON object merged into every request body (local endpoints default to disabling thinking)")
     parser.add_argument("--reflection-extra-body", type=json_object_arg, default=None,
-                        help="extra JSON object merged into reflection requests (overrides --extra-body keys)")
+                        help="extra JSON object merged into reflection requests, overriding --extra-body keys (local endpoints default to enabling thinking)")
+    parser.add_argument("--decision-max-tokens", type=positive_int, default=DEFAULT_DECISION_MAX_TOKENS,
+                        help=f"max_tokens for decision requests (default: {DEFAULT_DECISION_MAX_TOKENS}; auto-raised on reasoning/truncation)")
     parser.add_argument("--reflection-max-tokens", type=positive_int, default=DEFAULT_REFLECTION_MAX_TOKENS,
                         help=f"max_tokens for reflection requests (default: {DEFAULT_REFLECTION_MAX_TOKENS})")
     parser.add_argument("--adaptive-thinking", action=argparse.BooleanOptionalAction, default=True,
                         help="temporarily apply --reflection-extra-body on stalled/high-risk decisions (default: enabled)")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.extra_body is None and args.reflection_extra_body is None and is_local_base_url(args.base_url):
+        args.extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+        args.reflection_extra_body = {"chat_template_kwargs": {"enable_thinking": True}}
+    return args
 
 
 def main():
