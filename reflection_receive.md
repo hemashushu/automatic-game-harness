@@ -31,7 +31,7 @@ Expected output shape:
 | Field | Type | Constraints & Semantics |
 | --- | --- | --- |
 | `reflection` | `string \| null` | Stripped and clipped to `800` chars (`REFLECTION_LIMIT`). Must be a **nonblank string** when `tool_calls` is empty or on the final round (`final_reflection_round: true`). Setting `null` is only allowed on rounds `1`–`2` alongside a non-empty `tool_calls` array to run an intermediate lookup round. |
-| `working` | `string \| null` | Clipped to `480` chars (`WORKING_LIMIT`). `null` keeps the existing `working` string unchanged; `""` clears it; a non-empty string replaces it. |
+| `working` | `string \| null` | Stripped of absolute frame references and clipped to `480` chars (`WORKING_LIMIT`). `null` keeps the existing `working` string unchanged; `""` clears it; a non-empty string replaces it. |
 | `tool_calls` | `array` | List of at most `6` tool-call objects (`MAX_TOOL_CALLS_PER_ROUND = 6`; extra elements beyond 6 are truncated). |
 
 ### `response_format` Mode Differences
@@ -79,9 +79,9 @@ Creates a new entry or updates an existing entry in place.
 | Argument | Type | Required | Constraints & Side Effects |
 | --- | --- | --- | --- |
 | `category` | `string` | Yes | `"knowledge"`, `"skills"`, or `"episodes"`. |
-| `text` | `string` | Yes | Nonblank string (`content` alias also accepted), normalized to single-line whitespace and clipped to `500` chars (`NOTE_LIMIT`). |
-| `title` | `string` | No | Clipped to `120` chars (`TITLE_LIMIT`). If omitted or blank, derived from the first line of `text` (`<= 60` chars). |
-| `tags` | `string[]` | No | Up to `6` unique tags (lowercased, `<= 32` chars). On update, empty list preserves existing tags. |
+| `text` | `string` | Yes | Nonblank string (`content` alias also accepted), normalized to single-line whitespace, stripped of absolute frame references (while keeping relative durations like `12 frames`), and clipped to `500` chars (`NOTE_LIMIT`). |
+| `title` | `string` | No | Stripped of absolute frame references and clipped to `120` chars (`TITLE_LIMIT`). If omitted or blank after sanitization, derived from the first line of `text` (`<= 60` chars). |
+| `tags` | `string[]` | No | Up to `6` unique tags (lowercased, `<= 32` chars; frame-number tags like `frame_160` are dropped). On update, empty list preserves existing tags. |
 | `status` | `string` | No | `"hypothesis"`, `"verified"`, or `"contradicted"`. Defaults to `"verified"` for `episodes` and `"hypothesis"` for `knowledge`/`skills`. |
 | `evidence_ids` | `string[]` | No | Up to `6` strings; validated against existing non-self IDs in `_entry_index()` (invalid IDs such as frame numbers and self-references are filtered out; merged on update). |
 | `id` | `string` | No | Nonblank existing entry ID (`entry_id` alias also accepted). |
@@ -112,11 +112,11 @@ Replaces the persisted goal stack (`self.goals`, up to `6` goals).
 | `goals` | `object[]` | Yes | Up to `6` goal objects (`MAX_GOALS = 6`), each with unique `id`. |
 
 Each goal object supports:
-- `title` (`string`, required): Nonblank, clipped to `100` chars.
+- `title` (`string`, required): Stripped of absolute frame references, nonblank, clipped to `100` chars.
 - `id` (`string`, optional): Auto-assigned `g1`, `g2`, ... if omitted or blank.
 - `status` (`string`, optional): `"active"` (default), `"completed"`, or `"blocked"`.
 - `parent_id` (`string | null`, optional): Parent goal ID or `null`.
-- `notes` (`string`, optional): Clipped to `240` chars (omitted from stored dict if empty).
+- `notes` (`string`, optional): Stripped of absolute frame references and clipped to `240` chars (omitted from stored dict if empty).
 
 - **Returns**: `{"goals": [...]}`.
 
@@ -153,5 +153,5 @@ Curates which entry IDs appear in `active_context` during fast decisions.
 
 ### Final Reflection Round
 ```json
-{"reflection":"Attempt 2 confirmed Goombas defeat Mario on horizontal contact, while jumping cleanly onto the top defeats them. Updated s1 to verified and set a new goal to clear the tall green pipe.","working":"Jump onto the first Goomba (short hold 'a'), then hold 'right'+'a' to clear the tall pipe.","tool_calls":[{"name":"memory_upsert","arguments":{"category":"episodes","title":"Attempt 2 Goomba Stomp Success","text":"Stomped first Goomba cleanly at frame 128 before hitting tall pipe at frame 190.","tags":["attempt_2","combat"],"status":"verified"}},{"name":"memory_upsert","arguments":{"category":"skills","id":"s1","title":"Safe Enemy Stomp","text":"Move right and tap 'a' briefly before contact to land on top of Goombas.","tags":["combat"],"status":"verified","evidence_ids":["e2"]}},{"name":"goal_update","arguments":{"goals":[{"id":"g1","title":"Clear first Goomba and tall pipe","status":"active","parent_id":null}]}}]}
+{"reflection":"Attempt 2 confirmed Goombas defeat Mario on horizontal contact, while jumping cleanly onto the top defeats them. Updated s1 to verified and set a new goal to clear the tall green pipe.","working":"Jump onto the first Goomba (short hold 'a'), then hold 'right'+'a' to clear the tall pipe.","tool_calls":[{"name":"memory_upsert","arguments":{"category":"episodes","title":"Attempt 2 Goomba Stomp Success","text":"Stomped first Goomba cleanly before the first green pipe, then reached the tall pipe.","tags":["attempt_2","combat"],"status":"verified"}},{"name":"memory_upsert","arguments":{"category":"skills","id":"s1","title":"Safe Enemy Stomp","text":"Move right and tap 'a' briefly before contact to land on top of Goombas.","tags":["combat"],"status":"verified","evidence_ids":["e2"]}},{"name":"goal_update","arguments":{"goals":[{"id":"g1","title":"Clear first Goomba and tall pipe","status":"active","parent_id":null}]}}]}
 ```

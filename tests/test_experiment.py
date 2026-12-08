@@ -1703,6 +1703,74 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(snap["knowledge"][0]["evidence_ids"], [e3["id"]])
         self.assertEqual(snap["episodes"][0]["evidence_ids"], [])
 
+    def test_memory_strips_absolute_frame_references_and_keeps_hold_durations(self):
+        self.assertIn("Never include absolute frame numbers", PROMPTS["reflection"])
+
+        mem = Memory(self.memory_file, reset=True)
+        k1 = mem.upsert(
+            "knowledge",
+            "Failed Stomp Execution at Frame 160",
+            "In Attempt 3 (Attempt 3, Frame 160), Mario vanished (Frame 656). "
+            "Around Frame 883-929, hitting a block spawned a mushroom (Frames 649-661). "
+            "Lower platform (Frame 1071+) had a Goomba that vanished after Frame 284 while Mario approached.",
+            tags=["combat", "frame_160", "frame284", "frames-86-152"],
+            status="verified",
+        )
+        self.assertEqual(k1["entry"]["title"], "Failed Stomp Execution")
+        self.assertEqual(
+            k1["entry"]["text"],
+            "In Attempt 3 (Attempt 3), Mario vanished. "
+            "hitting a block spawned a mushroom. "
+            "Lower platform had a Goomba that vanished while Mario approached.",
+        )
+        self.assertEqual(k1["entry"]["tags"], ["combat"])
+
+        # Relative hold durations must remain intact.
+        s1 = mem.upsert(
+            "skills",
+            "Hill Stomp Timing",
+            "Release 'a' 1-2 frames before reaching a hill, then hold 'a' for 12 frames at Frame 482.",
+            status="verified",
+        )
+        self.assertEqual(
+            s1["entry"]["text"],
+            "Release 'a' 1-2 frames before reaching a hill, then hold 'a' for 12 frames.",
+        )
+
+        # Goals and working scratchpad also strip absolute frame numbers while keeping hold durations.
+        goals_out = mem.update_goals([
+            {
+                "id": "g1",
+                "title": "Jump past pipe at Frame 405",
+                "status": "active",
+                "parent_id": None,
+                "notes": "Hold 'a' for 16 frames after Frame 390.",
+            }
+        ])
+        self.assertEqual(goals_out["goals"][0]["title"], "Jump past pipe")
+        self.assertEqual(goals_out["goals"][0]["notes"], "Hold 'a' for 16 frames.")
+
+        working_out = mem.set_working("Release 'a' for 2 frames before pipe (Frame 439).")
+        self.assertEqual(working_out, "Release 'a' for 2 frames before pipe.")
+
+        # Legacy v3 memory files on disk with Frame numbers are scrubbed on load.
+        raw_saved = json.loads(self.memory_file.read_text(encoding="utf-8"))
+        raw_saved["episodes"].append({
+            "id": "e9",
+            "title": "Pipe Landing at Frame 439",
+            "text": "Attempt 12 (Frame 439): Landed on second green pipe safely.",
+            "tags": ["pipe", "frame_439"],
+            "status": "verified",
+            "evidence_ids": [],
+        })
+        self.memory_file.write_text(json.dumps(raw_saved), encoding="utf-8")
+
+        reloaded = Memory(self.memory_file)
+        ep = reloaded.snapshot()["episodes"][-1]
+        self.assertEqual(ep["title"], "Pipe Landing")
+        self.assertEqual(ep["text"], "Attempt 12: Landed on second green pipe safely.")
+        self.assertEqual(ep["tags"], ["pipe"])
+
 
 if __name__ == "__main__":
     unittest.main()

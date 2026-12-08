@@ -44,6 +44,37 @@ MEMORY_TOOL_NAMES = (
 READ_ONLY_TOOLS = frozenset({"memory_search", "memory_get"})
 
 
+_FRAME_NUM = r"(?:\bframes?\s*(?:=|#)?\s*\d+(?:\s*(?:[-–—~]|to)\s*#?\d+)?\+?|第\s*\d+(?:\s*[-–—~到至]\s*\d+)?\s*帧)"
+_FRAME_PREP = r"(?:at|on|in|by|near|around|after|before|from|until|since|during)\s+"
+_PAREN_ONLY_FRAME_RE = re.compile(r"\s*\(\s*(?:" + _FRAME_PREP + r")?" + _FRAME_NUM + r"\s*\)", re.IGNORECASE)
+_PAREN_TRAILING_FRAME_RE = re.compile(r"\s*[,;]\s*(?:" + _FRAME_PREP + r")?" + _FRAME_NUM + r"(?=\s*\))", re.IGNORECASE)
+_PAREN_LEADING_FRAME_RE = re.compile(r"(?<=\()\s*(?:" + _FRAME_PREP + r")?" + _FRAME_NUM + r"\s*[,;]\s*", re.IGNORECASE)
+_LEADING_PREP_FRAME_RE = re.compile(r"(?:^|(?<=[.!?;]\s))" + _FRAME_PREP + _FRAME_NUM + r"\s*[,:]?\s*", re.IGNORECASE)
+_INLINE_PREP_FRAME_RE = re.compile(r"(?:,\s*)?\s*\b" + _FRAME_PREP + _FRAME_NUM, re.IGNORECASE)
+_BARE_FRAME_RE = re.compile(_FRAME_NUM, re.IGNORECASE)
+_FRAME_TAG_RE = re.compile(r"^frames?[-_]?\d+(?:[-_]\d+)?\+?$", re.IGNORECASE)
+
+
+def _strip_frame_refs(text):
+    """Remove absolute frame references (e.g. 'Frame 160') while preserving durations (e.g. '12 frames')."""
+    cleaned = text
+    for pattern in (
+        _PAREN_ONLY_FRAME_RE,
+        _PAREN_TRAILING_FRAME_RE,
+        _PAREN_LEADING_FRAME_RE,
+        _LEADING_PREP_FRAME_RE,
+        _INLINE_PREP_FRAME_RE,
+        _BARE_FRAME_RE,
+    ):
+        cleaned = pattern.sub("", cleaned)
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!])", r"\1", cleaned)
+    cleaned = re.sub(r",\s*([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r":\s*:", ":", cleaned)
+    return cleaned.strip().strip(",;").strip()
+
+
 def clip_text(text, limit):
     if len(text) <= limit:
         return text
@@ -55,7 +86,7 @@ def working_value(value):
         return None
     if not isinstance(value, str):
         raise ValueError("working must be null or a string")
-    return clip_text(value, WORKING_LIMIT)
+    return clip_text(_strip_frame_refs(value), WORKING_LIMIT)
 
 
 def atomic_json(path, data):
@@ -86,7 +117,7 @@ def _normalize_tags(tags):
         if not isinstance(raw, str):
             raise ValueError("tags entries must be strings")
         tag = clip_text(raw.strip().lower(), 32)
-        if tag and tag not in seen:
+        if tag and not _FRAME_TAG_RE.match(tag) and tag not in seen:
             seen.add(tag)
             result.append(tag)
             if len(result) >= MAX_TAGS:
@@ -125,7 +156,7 @@ def _normalize_title_key(title):
 def _normalize_text(value, field_name):
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string")
-    text = value.strip()
+    text = _strip_frame_refs(" ".join(value.split()))
     if not text:
         raise ValueError(f"{field_name} must be nonblank")
     return clip_text(text, NOTE_LIMIT)
@@ -181,7 +212,7 @@ def _normalize_entry(raw, category):
     if raw_title is None:
         title = _derive_title(text)
     elif isinstance(raw_title, str):
-        title = clip_text(raw_title.strip(), TITLE_LIMIT) or _derive_title(text)
+        title = clip_text(_strip_frame_refs(raw_title), TITLE_LIMIT) or _derive_title(text)
     else:
         raise ValueError(f"{category} entry title must be a string")
     tags = _normalize_tags(raw.get("tags"))
@@ -218,7 +249,9 @@ def _normalize_goal(raw, next_goal_num, seen_ids):
     raw_title = raw.get("title")
     if not isinstance(raw_title, str) or not raw_title.strip():
         raise ValueError("goal title must be a nonblank string")
-    title = clip_text(raw_title.strip(), GOAL_TITLE_LIMIT)
+    title = clip_text(_strip_frame_refs(raw_title), GOAL_TITLE_LIMIT)
+    if not title:
+        raise ValueError("goal title must be a nonblank string")
     raw_id = raw.get("id")
     if raw_id is None or (isinstance(raw_id, str) and not raw_id.strip()):
         while f"g{next_goal_num}" in seen_ids:
@@ -251,7 +284,7 @@ def _normalize_goal(raw, next_goal_num, seen_ids):
     if notes is None:
         notes_text = ""
     elif isinstance(notes, str):
-        notes_text = clip_text(notes.strip(), GOAL_NOTES_LIMIT)
+        notes_text = clip_text(_strip_frame_refs(notes), GOAL_NOTES_LIMIT)
     else:
         raise ValueError("goal notes must be a string")
 
@@ -378,7 +411,7 @@ class MemoryStore(ABC):
             if raw_title is None:
                 title = _derive_title(text)
             elif isinstance(raw_title, str):
-                title = clip_text(raw_title.strip(), TITLE_LIMIT) or _derive_title(text)
+                title = clip_text(_strip_frame_refs(raw_title), TITLE_LIMIT) or _derive_title(text)
             else:
                 raise ValueError("memory_upsert.title must be a string")
             tags = _normalize_tags(args.get("tags"))
@@ -732,8 +765,9 @@ class JsonMemoryStore(MemoryStore):
         if category not in CATEGORIES:
             raise ValueError(f"category must be one of: {', '.join(CATEGORIES)}")
         norm_text = _normalize_text(text, "text")
-        explicit_title = bool((title or "").strip())
-        norm_title = clip_text((title or "").strip(), TITLE_LIMIT) or _derive_title(norm_text)
+        clean_title = _strip_frame_refs(title or "")
+        explicit_title = bool(clean_title)
+        norm_title = clip_text(clean_title, TITLE_LIMIT) or _derive_title(norm_text)
         norm_tags = _normalize_tags(tags)
         norm_status = _normalize_status(status, category)
         raw_evidence = _normalize_evidence_ids(evidence_ids)
