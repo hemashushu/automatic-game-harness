@@ -35,31 +35,18 @@ uv sync --locked --python 3.13
 
 ## Running the agent
 
-The agent works with any OpenAI-compatible Chat Completions API that accepts multiple image inputs and structured JSON (`json_schema` or `json_object`). That can be a local inference server (such as llama.cpp, vLLM, or Unsloth Studio) or a remote API provider. Requests always send `"stream": false`.
+The agent targets a local `llama-server` (for example, launched via Unsloth Studio) exposing an OpenAI-compatible `/v1/chat/completions` endpoint with multi-image input, strict `json_schema` structured outputs, and `chat_template_kwargs.enable_thinking`. Requests always send `"stream": false`, with thinking disabled by default for fast gameplay decisions (`--decision-thinking` to enable) and enabled for reflections (`--no-reflection-thinking` to disable).
 
-By default, the agent opens a live game window, sends three native-resolution screenshots per decision (`t-8`, `t-4`, and `t` — pass `--observation-frames 2` or `--image-size 192x192` for lower latency), and pauses the game while waiting for a reply. Close the window or press `Ctrl+C` to stop.
+By default, the agent opens a live game window, sends up to three multi-scale native-resolution screenshots per decision (pass `--observation-frames 2` or `--image-size 192x192` for lower latency), and pauses the game while waiting for a reply. Close the window or press `Ctrl+C` to stop.
 
-### Local API
+### Local `llama-server`
 
-Connect to a local OpenAI-compatible server (such as `llama-server`) on port `8888`:
+Connect to a local `llama-server` on port `8888`:
 
 ```bash
-LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
+uv run --locked --python 3.13 cli.py \
   --base-url http://localhost:8888/ \
   --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL
-```
-
-### Remote API (DeepSeek)
-
-Connect to DeepSeek (`deepseek-flash`) with `json_object` output, thinking disabled on gameplay decisions, and thinking enabled only during reflections:
-
-```bash
-LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 cli.py \
-  --base-url https://api.deepseek.com \
-  --model deepseek-flash \
-  --response-format json_object \
-  --extra-body '{"thinking":{"type":"disabled"}}' \
-  --reflection-extra-body '{"thinking":{"type":"enabled"}}'
 ```
 
 ### Headless experiment
@@ -67,7 +54,7 @@ LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 cli.py \
 Run without a game window using fixed budgets and an isolated memory file:
 
 ```bash
-LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
+uv run --locked --python 3.13 cli.py \
   --base-url http://localhost:8888/ \
   --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL \
   --display none --max-attempts 10 --max-decisions 500 \
@@ -78,7 +65,7 @@ LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
 
 ## Outputs
 
-- **Memory**: Long-term `episodic` and `semantic` notes are saved to `memory/<env>.json` (or `--memory-file`) and reused on the next run unless `--reset-memory` is passed.
+- **Memory**: Structured `knowledge`, `skills`, `episodes`, and `goals` are saved to `memory/<env>.json` (or `--memory-file`) and reused on the next run unless `--reset-memory` is passed.
 - **Audit logs**: Each run writes a folder under `runs/` with `summary.json` (outcomes, furthest distance, and average latency), `events.jsonl` (full trace of every prompt, response, action, and memory update), and `frames/`.
 
 For all flags and environment variables, see [CLI.md](CLI.md). For the rules and mechanics of the experiment, see [DESIGN.md](DESIGN.md).

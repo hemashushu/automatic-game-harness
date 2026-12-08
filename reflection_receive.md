@@ -34,10 +34,9 @@ Expected output shape:
 | `working` | `string \| null` | Stripped of absolute frame references and clipped to `480` chars (`WORKING_LIMIT`). `null` keeps the existing `working` string unchanged; `""` clears it; a non-empty string replaces it. |
 | `tool_calls` | `array` | List of at most `6` tool-call objects (`MAX_TOOL_CALLS_PER_ROUND = 6`; extra elements beyond 6 are truncated). |
 
-### `response_format` Mode Differences
+### Schema Enforcement
 
-- **`json_schema` (default)**: `require_keys` enforces exact keys `{"reflection", "working", "tool_calls"}` (`additionalProperties: false`).
-- **`json_object` / `none`**: Rejects any key outside `{"reflection", "working", "tool_calls"}`, requires at least one of `reflection` or `tool_calls`, and defaults omitted keys to `"reflection": None`, `"working": None`, `"tool_calls": []`.
+`require_keys` strictly enforces exact keys `{"reflection", "working", "tool_calls"}` (`additionalProperties: false`), matching the strict `json_schema` `response_format` sent to `llama-server`.
 
 ---
 

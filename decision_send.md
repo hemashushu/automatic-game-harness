@@ -7,7 +7,7 @@ This document describes the exact payload sent to the model during **fast gamepl
 ## 1. HTTP Request Envelope
 
 - **Method & Endpoint**: `POST <base_url>/v1/chat/completions` (`ModelClient` appends `/v1/chat/completions` if `base_url` does not end with `/v1`).
-- **Headers**: `Content-Type: application/json` (plus `Authorization: Bearer <api_key>` when configured).
+- **Headers**: `Content-Type: application/json`.
 - **Top-Level Request JSON**:
   - `model` (`string`): Model identifier passed via `--model` / `LLM_MODEL`.
   - `messages` (`array`, length `2`):
@@ -16,41 +16,38 @@ This document describes the exact payload sent to the model during **fast gamepl
   - `stream` (`boolean`): Always `false`.
   - `temperature` (`float`): `--temperature` (default `0.5`).
   - `max_tokens` (`integer`):
-    - **Normal decision**: `max(--decision-max-tokens (default 768), _decision_token_floor)`. `_decision_token_floor` starts at `0`, or automatically rises to `3072` if `--extra-body` enables thinking, reasoning output is detected while thinking is not `"off"`, or a normal decision hits `finish_reason == "length"`.
-    - **Adaptive thinking decision**: `max(effective_decision_max_tokens, 3072)` on attempt `0`; if rejected or truncated, retries fall back to normal decision `max_tokens` and `base_extra_body`.
-  - `response_format` (`object`, omitted when `--response-format none`):
-    - `--response-format json_schema` (default):
-      ```json
-      {
-        "type": "json_schema",
-        "json_schema": {
-          "name": "decision",
-          "strict": true,
-          "schema": {
-            "type": "object",
-            "properties": {
-              "buttons": {
-                "type": "array",
-                "items": {"type": "string", "enum": ["<available_buttons...>"]},
-                "maxItems": "<len(available_buttons)>"
-              },
-              "frames": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 24
-              }
+    - **Normal decision**: `max(--decision-max-tokens (default 768), _decision_token_floor)`. `_decision_token_floor` starts at `0` (or `3072` when `--decision-thinking` is passed) and automatically rises to `3072` if a normal decision hits `finish_reason == "length"`.
+    - **Adaptive thinking decision**: `max(effective_decision_max_tokens, 3072)` on attempt `0`; if rejected or truncated, retries fall back to `enable_thinking: false` and normal decision `max_tokens`.
+  - `response_format` (`object`): Always strict `json_schema`:
+    ```json
+    {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "decision",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "buttons": {
+              "type": "array",
+              "items": {"type": "string", "enum": ["<available_buttons...>"]},
+              "maxItems": "<len(available_buttons)>"
             },
-            "required": ["buttons", "frames"],
-            "additionalProperties": false
-          }
+            "frames": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 24
+            }
+          },
+          "required": ["buttons", "frames"],
+          "additionalProperties": false
         }
       }
-      ```
-    - `--response-format json_object`: `{"type": "json_object"}`.
-    - `--response-format none`: Field omitted.
-  - **Extra Body Parameters**:
-    - **Normal decision**: Uses `--extra-body`. When `--base-url` targets a local or LAN host and neither `--extra-body` nor `--reflection-extra-body` is passed, `cli.py` automatically sets `chat_template_kwargs: {"enable_thinking": false}`.
-    - **Adaptive thinking decision** (when `--adaptive-thinking` is enabled, `reflection_extra_body` is present, and a trigger fires): Overlays `--reflection-extra-body` (with any `max_tokens` key stripped) onto `--extra-body` for attempt `0` only. Triggers are:
+    }
+    ```
+  - `chat_template_kwargs` (`object`):
+    - **Normal decision**: `{"enable_thinking": false}` by default (`{"enable_thinking": true}` when `--decision-thinking` is passed).
+    - **Adaptive thinking decision** (when `--adaptive-thinking` is enabled, `--decision-thinking` is off, and a trigger fires): sets `{"enable_thinking": true}` for attempt `0` only. Triggers are:
       - `post_surprise`: Immediately after a `surprise_reflection`.
       - `visual_stall`: `consecutive_stalls >= 2` and `consecutive_stall_frames >= 8` (`VISUAL_STALL_COOLDOWN = 2`).
       - `recurring_failure_zone`: `current_frame` within `[death_frame - 36, death_frame + 12]` of `>= 2` prior failed attempts (`ADAPTIVE_THINKING_COOLDOWN = 3`).

@@ -10,23 +10,12 @@ All options are optional. Run `uv run --locked --python 3.13 cli.py --help` to p
 
 ## Common examples
 
-Connect to a local OpenAI-compatible API:
+Connect to a local `llama-server` (e.g., launched via Unsloth Studio):
 
 ```bash
-LLM_API_KEY="your-api-key" uv run --locked --python 3.13 cli.py \
+uv run --locked --python 3.13 cli.py \
   --base-url http://localhost:8888/ \
-  --model unsloth/Qwen3.5-9B-GGUF:Q6_K
-```
-
-Connect to DeepSeek (`deepseek-flash`) with `json_object` format, thinking disabled for decisions, and thinking enabled for reflections:
-
-```bash
-LLM_API_KEY="your-deepseek-key" uv run --locked --python 3.13 cli.py \
-  --base-url https://api.deepseek.com \
-  --model deepseek-flash \
-  --response-format json_object \
-  --extra-body '{"thinking":{"type":"disabled"}}' \
-  --reflection-extra-body '{"thinking":{"type":"enabled"}}'
+  --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL
 ```
 
 Run headless with fixed attempt/decision limits and an isolated memory file:
@@ -65,23 +54,21 @@ uv run --locked --python 3.13 cli.py --observation-frames 2 --image-size 192x192
 
 Reflections and retries also count toward `inference_calls` in `summary.json`. A run ends when the game is cleared, `--max-attempts` or `--max-decisions` is reached, decision retries run out, the API fails, or you press `Ctrl+C` / close the window (if reflection format retries run out, that reflection is skipped and the run continues).
 
-## Model API connection
+## Local `llama-server` connection
 
-The target endpoint must be an OpenAI-compatible Chat Completions API that accepts multiple `image_url` inputs. Requests always set `"stream": false`.
+The target endpoint must be a local `llama-server` (such as one launched via Unsloth Studio) exposing OpenAI-compatible `/v1/chat/completions` with multi-image input, strict `json_schema` support, and `chat_template_kwargs.enable_thinking`. Requests always set `"stream": false` and use strict `json_schema` `response_format`.
 
 | Option / Env Var | Default | Description |
 | --- | --- | --- |
-| `--base-url URL` / `LLM_BASE_URL` | `http://127.0.0.1:8080/v1` | API base URL. `/v1` is appended automatically if missing, then `/chat/completions` is called. |
-| `--model MODEL` / `LLM_MODEL` | `mario-vlm` | Model name or ID expected by the API server. |
-| `LLM_API_KEY` | Unset | Bearer token sent in the `Authorization` header when set. |
+| `--base-url URL` / `LLM_BASE_URL` | `http://127.0.0.1:8080/v1` | `llama-server` base URL. `/v1` is appended automatically if missing, then `/chat/completions` is called. |
+| `--model MODEL` / `LLM_MODEL` | `mario-vlm` | Model name or ID served by `llama-server`. |
 | `--timeout SECONDS` | `120` | HTTP read timeout in seconds (connection timeout is fixed at 5 seconds). |
 | `--temperature NUMBER` | `0.5` | Sampling temperature from `0` to `2`. |
-| `--response-format {json_schema,json_object,none}` | `json_schema` | Structured output mode. Use `json_object` for APIs (like DeepSeek) that do not support `json_schema`. |
-| `--extra-body JSON` | Unset (local: `enable_thinking: false`) | Extra JSON object merged into every request body (for example, `'{"thinking":{"type":"disabled"}}'`). When both `--extra-body` and `--reflection-extra-body` are omitted and `--base-url` targets a local/LAN host, defaults to `{"chat_template_kwargs":{"enable_thinking":false}}`; pass `'{}'` to leave server defaults unchanged. |
-| `--reflection-extra-body JSON` | Unset (local: `enable_thinking: true`) | Extra JSON object merged into reflection requests only (overrides `--extra-body` keys). When both `--extra-body` and `--reflection-extra-body` are omitted on a local/LAN `--base-url`, defaults to `{"chat_template_kwargs":{"enable_thinking":true}}`. |
-| `--decision-max-tokens N` | `768` | `max_tokens` budget for decision requests (auto-raised to `3072` when reasoning output or `finish_reason="length"` truncation is detected). |
+| `--decision-thinking` / `--no-decision-thinking` | Disabled | Enable `llama-server` thinking (`chat_template_kwargs.enable_thinking`) on gameplay decisions (baseline `3072` `max_tokens` when enabled). |
+| `--reflection-thinking` / `--no-reflection-thinking` | Enabled | Enable `llama-server` thinking (`chat_template_kwargs.enable_thinking`) during reflection. |
+| `--decision-max-tokens N` | `768` | `max_tokens` budget for decision requests (auto-raised to `3072` when `--decision-thinking` is enabled or `finish_reason="length"` truncation occurs). |
 | `--reflection-max-tokens N` | `8192` | `max_tokens` budget for reflection requests (increase if thinking mode truncates output). |
-| `--adaptive-thinking` / `--no-adaptive-thinking` | Enabled | Temporarily apply `--reflection-extra-body` on stalled, post-surprise, or recurring failure-zone decisions (capped at `3072` `max_tokens`). |
+| `--adaptive-thinking` / `--no-adaptive-thinking` | Enabled | Temporarily enable thinking on stalled, post-surprise, or recurring failure-zone decisions (capped at `3072` `max_tokens`). |
 
 Command-line flags (`--base-url`, `--model`) override `LLM_BASE_URL` and `LLM_MODEL`.
 
@@ -89,7 +76,7 @@ Command-line flags (`--base-url`, `--model`) override `LLM_BASE_URL` and `LLM_MO
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--memory-file PATH` | `memory/<env>.json` | JSON file used to load and save `episodic` and `semantic` notes (`/` in `<env>` becomes `_`). |
+| `--memory-file PATH` | `memory/<env>.json` | JSON file used to load and save `knowledge`, `skills`, `episodes`, and `goals` (`/` in `<env>` becomes `_`). |
 | `--reset-memory` | Off | Clear the selected memory file before starting the run. |
 | `--runs-dir PATH` | `runs` | Root directory where per-run folders (`events.jsonl`, `frames/`, `summary.json`) are saved. |
 | `-h`, `--help` | Off | Show command-line help and exit. |

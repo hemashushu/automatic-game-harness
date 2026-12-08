@@ -7,7 +7,7 @@ This document describes the exact payload sent to the model during **reflection*
 ## 1. HTTP Request Envelope
 
 - **Method & Endpoint**: `POST <base_url>/v1/chat/completions` (`ModelClient` appends `/v1/chat/completions` if `base_url` does not end with `/v1`).
-- **Headers**: `Content-Type: application/json` (plus `Authorization: Bearer <api_key>` when configured).
+- **Headers**: `Content-Type: application/json`.
 - **Top-Level Request JSON**:
   - `model` (`string`): Model identifier passed via `--model` / `LLM_MODEL`.
   - `messages` (`array`, length `2`):
@@ -16,62 +16,59 @@ This document describes the exact payload sent to the model during **reflection*
   - `stream` (`boolean`): Always `false`.
   - `temperature` (`float`): `--temperature` (default `0.5`).
   - `max_tokens` (`integer`): `--reflection-max-tokens` (default `8192`). On a retry triggered by `finish_reason == "length"`, escalated via `min(max(sent_max_tokens * 2, 8192), 16384)`.
-  - `response_format` (`object`, omitted when `--response-format none`):
-    - `--response-format json_schema` (default):
-      ```json
-      {
-        "type": "json_schema",
-        "json_schema": {
-          "name": "reflection",
-          "strict": true,
-          "schema": {
-            "type": "object",
-            "properties": {
-              "reflection": {
-                "anyOf": [
-                  {"type": "string", "maxLength": 800},
-                  {"type": "null"}
-                ]
-              },
-              "working": {
-                "anyOf": [
-                  {"type": "string", "maxLength": 480},
-                  {"type": "null"}
-                ]
-              },
-              "tool_calls": {
-                "type": "array",
-                "maxItems": 6,
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "name": {
-                      "type": "string",
-                      "enum": [
-                        "memory_search",
-                        "memory_get",
-                        "memory_upsert",
-                        "memory_delete",
-                        "goal_update",
-                        "pin_context"
-                      ]
-                    },
-                    "arguments": {"type": "object"}
-                  },
-                  "required": ["name", "arguments"],
-                  "additionalProperties": false
-                }
-              }
+  - `response_format` (`object`): Always strict `json_schema`:
+    ```json
+    {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "reflection",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "reflection": {
+              "anyOf": [
+                {"type": "string", "maxLength": 800},
+                {"type": "null"}
+              ]
             },
-            "required": ["reflection", "working", "tool_calls"],
-            "additionalProperties": false
-          }
+            "working": {
+              "anyOf": [
+                {"type": "string", "maxLength": 480},
+                {"type": "null"}
+              ]
+            },
+            "tool_calls": {
+              "type": "array",
+              "maxItems": 6,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "enum": [
+                      "memory_search",
+                      "memory_get",
+                      "memory_upsert",
+                      "memory_delete",
+                      "goal_update",
+                      "pin_context"
+                    ]
+                  },
+                  "arguments": {"type": "object"}
+                },
+                "required": ["name", "arguments"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["reflection", "working", "tool_calls"],
+          "additionalProperties": false
         }
       }
-      ```
-    - `--response-format json_object`: `{"type": "json_object"}`.
-    - `--response-format none`: Field omitted.
-  - **Extra Body Parameters**: Merges `--extra-body` with `--reflection-extra-body` (reflection overrides colliding keys). When `--base-url` targets a local or LAN host and neither flag is provided, `cli.py` automatically sets `chat_template_kwargs: {"enable_thinking": true}` on reflection requests.
+    }
+    ```
+  - `chat_template_kwargs` (`object`): `{"enable_thinking": true}` by default (`--no-reflection-thinking` sets `false`).
 
 ---
 

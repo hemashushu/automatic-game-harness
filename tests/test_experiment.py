@@ -16,13 +16,13 @@ from PIL import Image
 import requests
 
 from game_harness.action import Action
-from game_harness.agent import Agent, detect_thinking_state, format_thinking_status
+from game_harness.agent import Agent, format_thinking_status
 from game_harness.environment import MarioEnvironment
 from game_harness.memory import MAX_TOOL_CALLS_PER_ROUND, Memory, MemoryStore
 from game_harness.model import ModelClient, Reply
 from game_harness.observation import Observation, encode_scene_signature, scene_signature_similarity
 from game_harness.recorder import Recorder
-from cli import is_local_base_url, json_object_arg, parse_args
+from cli import parse_args
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS = {
@@ -519,48 +519,13 @@ class HarnessTest(unittest.TestCase):
             with self.subTest(buttons=buttons, frames=frames), self.assertRaises(ValueError):
                 Action.parse(decision(buttons, frames), ("a", "b"))
 
-    def test_non_streaming_response_format_and_extra_body(self):
-        # Verify json_object mode, non-streaming, extra_body, and reflection_extra_body override.
-        model = FakeModel([decision(["right"], 1), reflection()])
-        agent = self.make_agent(
-            model,
-            FakeEnvironment(["cleared"]),
-            response_format="json_object",
-            extra_body={"thinking": {"type": "disabled"}, "seed": 42},
-            reflection_extra_body={"thinking": {"type": "enabled"}},
-        )
-        self.assertEqual(agent.run(), "cleared")
-        self.assertFalse(model.bodies[0]["stream"])
-        self.assertFalse(model.bodies[1]["stream"])
-        self.assertEqual(model.bodies[0]["response_format"], {"type": "json_object"})
-        self.assertEqual(model.bodies[1]["response_format"], {"type": "json_object"})
-        self.assertEqual(model.bodies[0]["thinking"], {"type": "disabled"})
-        self.assertEqual(model.bodies[0]["seed"], 42)
-        self.assertEqual(model.bodies[1]["thinking"], {"type": "enabled"})
-        self.assertEqual(model.bodies[1]["seed"], 42)
-        reqs = self.events(agent, "model_request")
-        self.assertEqual(reqs[0]["extra_body"], {"thinking": {"type": "disabled"}, "seed": 42})
-        self.assertEqual(reqs[1]["extra_body"], {"thinking": {"type": "enabled"}, "seed": 42})
-
-        # Verify response_format="none" omits response_format from body.
-        none_model = FakeModel([decision(["right"], 1), reflection()])
-        none_agent = self.make_agent(none_model, FakeEnvironment(["cleared"]), response_format="none")
-        self.assertEqual(none_agent.run(), "cleared")
-        self.assertNotIn("response_format", none_model.bodies[0])
-        self.assertNotIn("response_format", none_model.bodies[1])
-
-    def test_json_object_arg_validation(self):
-        self.assertEqual(json_object_arg('{"thinking":{"type":"disabled"}}'), {"thinking": {"type": "disabled"}})
-        for bad in ("not-json", "[1, 2]", '{"model":"x"}', '{"stream":true}', '{"response_format":{}}'):
-            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
-                json_object_arg(bad)
-
-    def test_json_object_tolerant_memory_patch(self):
+    def test_memory_upsert_content_alias_and_unknown_tool_retry(self):
         env = FakeEnvironment(["failed", "cleared"])
         model = FakeModel([
             decision(["right"], 1),
             {
-                "reflection": "Omitted tool_calls/working defaults and content alias work.",
+                "reflection": "Content alias works under strict reflection keys.",
+                "working": None,
                 "tool_calls": [
                     {
                         "name": "memory_upsert",
@@ -590,7 +555,7 @@ class HarnessTest(unittest.TestCase):
             },
             reflection(),
         ])
-        agent = self.make_agent(model, env, response_format="json_object", format_retries=1)
+        agent = self.make_agent(model, env, format_retries=1)
         self.assertEqual(agent.run(), "cleared")
         self.assertEqual([r["status"] for r in self.events(agent, "model_response")], [
             "accepted", "accepted", "accepted", "invalid", "accepted",
@@ -627,16 +592,6 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(agent.run(), "cleared")
         self.assertEqual(model.bodies[0]["max_tokens"], 768)
         self.assertEqual(model.bodies[1]["max_tokens"], 16384)
-
-        override_model = FakeModel([decision(["right"], 1), reflection()])
-        override_agent = self.make_agent(
-            override_model,
-            FakeEnvironment(["cleared"]),
-            reflection_max_tokens=16384,
-            reflection_extra_body={"max_tokens": 12000},
-        )
-        self.assertEqual(override_agent.run(), "cleared")
-        self.assertEqual(override_model.bodies[1]["max_tokens"], 12000)
 
     def test_tolerant_json_extraction_and_length_clipping(self):
         fenced_decision = '```json\n{"buttons":["right"],"frames":1}\n```'
@@ -746,8 +701,6 @@ class HarnessTest(unittest.TestCase):
             model,
             env,
             reflect_every=10,
-            extra_body={"thinking": {"type": "disabled"}},
-            reflection_extra_body={"thinking": {"type": "enabled"}},
         )
         self.assertEqual(agent.run(), "cleared")
         reflections = self.events(agent, "reflection")
@@ -755,10 +708,12 @@ class HarnessTest(unittest.TestCase):
         reqs = self.events(agent, "model_request")
         # Post-surprise decision (#2) uses adaptive thinking with 3072 max_tokens, #3 returns to fast mode.
         self.assertEqual(reqs[2]["adaptive_reason"], "post_surprise")
-        self.assertEqual(reqs[2]["extra_body"], {"thinking": {"type": "enabled"}})
+        self.assertTrue(reqs[2]["thinking"])
+        self.assertEqual(model.bodies[2]["chat_template_kwargs"], {"enable_thinking": True})
         self.assertEqual(reqs[2]["max_tokens"], 3072)
         self.assertIsNone(reqs[3]["adaptive_reason"])
-        self.assertEqual(reqs[3]["extra_body"], {"thinking": {"type": "disabled"}})
+        self.assertFalse(reqs[3]["thinking"])
+        self.assertEqual(model.bodies[3]["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual(reqs[3]["max_tokens"], 768)
 
     def test_reflection_includes_high_delta_keyframes_and_clears_after(self):
@@ -832,17 +787,15 @@ class HarnessTest(unittest.TestCase):
             env,
             reflect_every=10,
             format_retries=1,
-            extra_body={"thinking": {"type": "disabled"}},
-            reflection_extra_body={"thinking": {"type": "enabled"}, "max_tokens": 8192},
         )
         self.assertEqual(agent.run(), "cleared")
         reqs = self.events(agent, "model_request")
         self.assertIsNone(reqs[0]["adaptive_reason"])
         self.assertEqual(reqs[2]["adaptive_reason"], "visual_stall")
-        self.assertEqual(reqs[2]["extra_body"], {"thinking": {"type": "enabled"}})
+        self.assertTrue(reqs[2]["thinking"])
         self.assertEqual(reqs[2]["max_tokens"], 3072)
         self.assertIsNone(reqs[3]["adaptive_reason"])
-        self.assertEqual(reqs[3]["extra_body"], {"thinking": {"type": "disabled"}})
+        self.assertFalse(reqs[3]["thinking"])
         self.assertEqual(reqs[3]["max_tokens"], 768)
 
         # Recurring failure zone check + --no-adaptive-thinking flag check.
@@ -862,8 +815,6 @@ class HarnessTest(unittest.TestCase):
             model2,
             env2,
             reflect_every=10,
-            extra_body={"thinking": {"type": "disabled"}},
-            reflection_extra_body={"thinking": {"type": "enabled"}},
             adaptive_thinking=True,
         )
         self.assertEqual(agent2.run(), "cleared")
@@ -878,8 +829,6 @@ class HarnessTest(unittest.TestCase):
             model3,
             env3,
             reflect_every=10,
-            extra_body={"thinking": {"type": "disabled"}},
-            reflection_extra_body={"thinking": {"type": "enabled"}},
             adaptive_thinking=False,
         )
         self.assertEqual(agent3.run(), "cleared")
@@ -899,8 +848,6 @@ class HarnessTest(unittest.TestCase):
             model,
             env,
             reflect_every=10,
-            extra_body={"thinking": {"type": "disabled"}},
-            reflection_extra_body={"thinking": {"type": "enabled"}},
         )
         self.assertEqual(agent.run(), "cleared")
         reqs = self.events(agent, "model_request")
@@ -1013,20 +960,11 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("format_error", reqs[4]["user_data"])
 
     def test_stdout_reports_thinking_state_and_reflection_triggers(self):
-        self.assertEqual(detect_thinking_state({"thinking": {"type": "disabled"}}), "off")
-        self.assertEqual(detect_thinking_state({"thinking": {"type": "enabled"}}), "on")
-        self.assertEqual(detect_thinking_state({"enable_thinking": True}), "on")
-        self.assertEqual(detect_thinking_state({"chat_template_kwargs": {"enable_thinking": False}}), "off")
-        self.assertEqual(detect_thinking_state({"reasoning_effort": "medium"}), "on")
-        self.assertEqual(detect_thinking_state({"reasoning_effort": "none"}), "off")
-        self.assertEqual(detect_thinking_state({}), "default")
+        self.assertEqual(format_thinking_status(False), "thinking=off")
+        self.assertEqual(format_thinking_status(True), "thinking=on")
         self.assertEqual(
-            format_thinking_status({"thinking": {"type": "enabled"}}, adaptive_reason="post_surprise"),
+            format_thinking_status(True, adaptive_reason="post_surprise"),
             "thinking=on (adaptive:post_surprise)",
-        )
-        self.assertEqual(
-            format_thinking_status({}, adaptive_reason="visual_stall"),
-            "thinking=adaptive(visual_stall)",
         )
 
         class SurpriseEnv(FakeEnvironment):
@@ -1063,8 +1001,6 @@ class HarnessTest(unittest.TestCase):
             model,
             env,
             reflect_every=10,
-            extra_body={"thinking": {"type": "disabled"}},
-            reflection_extra_body={"thinking": {"type": "enabled"}},
             adaptive_thinking=True,
         )
         buf = StringIO()
@@ -1133,8 +1069,6 @@ class HarnessTest(unittest.TestCase):
             env,
             reflect_every=10,
             format_retries=1,
-            extra_body={"thinking": {"type": "disabled"}},
-            reflection_extra_body={"thinking": {"type": "enabled"}},
             adaptive_thinking=True,
         )
         self.assertEqual(agent.run(), "cleared")
@@ -1342,26 +1276,11 @@ class HarnessTest(unittest.TestCase):
         thinking_agent = self.make_agent(
             thinking_model,
             FakeEnvironment(["cleared"]),
-            extra_body={"thinking": {"type": "enabled"}},
+            decision_thinking=True,
         )
         self.assertEqual(thinking_agent.run(), "cleared")
         self.assertEqual(thinking_model.bodies[0]["max_tokens"], 3072)
-
-    def test_reasoning_detection_raises_decision_token_floor_across_attempts(self):
-        env = FakeEnvironment(["failed", "cleared"])
-        model = FakeModel([
-            Reply(json.dumps(decision(["right"], 1)), finish_reason="stop", reasoning_content="short thought"),
-            reflection(),
-            decision(["right"], 1),
-            reflection(),
-        ])
-        agent = self.make_agent(model, env, reflect_every=10)
-        buf = StringIO()
-        with redirect_stdout(buf):
-            self.assertEqual(agent.run(), "cleared")
-        self.assertIn("reasoning output detected; raising decision max_tokens to 3072", buf.getvalue())
-        self.assertEqual(model.bodies[0]["max_tokens"], 768)
-        self.assertEqual(model.bodies[2]["max_tokens"], 3072)
+        self.assertEqual(thinking_model.bodies[0]["chat_template_kwargs"], {"enable_thinking": True})
 
     def test_length_truncation_escalation_for_decision_and_reflection(self):
         env = FakeEnvironment(["in_progress", "cleared"])
@@ -1410,8 +1329,6 @@ class HarnessTest(unittest.TestCase):
             env,
             reflect_every=10,
             format_retries=1,
-            extra_body={"thinking": {"type": "disabled"}},
-            reflection_extra_body={"thinking": {"type": "enabled"}},
         )
         self.assertEqual(agent.run(), "cleared")
         reqs = [r for r in self.events(agent, "model_request") if r["user_data"]["event"] == "decision"]
@@ -1429,51 +1346,18 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(agent.run(), "cleared")
         self.assertEqual(env.executed, [("right",), ("right",)])
 
-    def test_local_endpoint_defaults_disable_decision_and_enable_reflection_thinking(self):
-        for local_url in (
-            "http://localhost:8888/",
-            "http://127.0.0.1:8080/v1",
-            "http://[::1]:8888/",
-            "http://192.168.1.10:8888/",
-            "http://gpu-box.local:8888",
-        ):
-            with self.subTest(local_url=local_url):
-                self.assertTrue(is_local_base_url(local_url))
+    def test_llama_server_defaults_and_thinking_flags(self):
+        defaults = parse_args(["--base-url", "http://localhost:8888/"])
+        self.assertFalse(defaults.decision_thinking)
+        self.assertTrue(defaults.reflection_thinking)
+        self.assertTrue(defaults.adaptive_thinking)
+        self.assertEqual(defaults.decision_max_tokens, 768)
+        self.assertEqual(defaults.reflection_max_tokens, 8192)
 
-        for remote_url in (
-            "https://api.deepseek.com",
-            "https://api.openai.com/v1",
-            "http://8.8.8.8:8080",
-        ):
-            with self.subTest(remote_url=remote_url):
-                self.assertFalse(is_local_base_url(remote_url))
-
-        local_args = parse_args(["--base-url", "http://localhost:8888/"])
-        self.assertEqual(local_args.extra_body, {"chat_template_kwargs": {"enable_thinking": False}})
-        self.assertEqual(local_args.reflection_extra_body, {"chat_template_kwargs": {"enable_thinking": True}})
-        self.assertTrue(local_args.adaptive_thinking)
-
-        local_opt_out = parse_args(["--base-url", "http://localhost:8888/", "--no-adaptive-thinking"])
-        self.assertFalse(local_opt_out.adaptive_thinking)
-
-        remote_args = parse_args(["--base-url", "https://api.deepseek.com"])
-        self.assertIsNone(remote_args.extra_body)
-        self.assertIsNone(remote_args.reflection_extra_body)
-        self.assertTrue(remote_args.adaptive_thinking)
-
-        opt_out_args = parse_args(["--base-url", "http://localhost:8888/", "--extra-body", "{}"])
-        self.assertEqual(opt_out_args.extra_body, {})
-        self.assertIsNone(opt_out_args.reflection_extra_body)
-        self.assertTrue(opt_out_args.adaptive_thinking)
-
-        custom_args = parse_args([
-            "--base-url", "http://localhost:8888/",
-            "--extra-body", '{"seed": 7}',
-            "--reflection-extra-body", '{"thinking": {"type": "enabled"}}',
-        ])
-        self.assertEqual(custom_args.extra_body, {"seed": 7})
-        self.assertEqual(custom_args.reflection_extra_body, {"thinking": {"type": "enabled"}})
-        self.assertTrue(custom_args.adaptive_thinking)
+        all_on = parse_args(["--decision-thinking", "--no-reflection-thinking", "--no-adaptive-thinking"])
+        self.assertTrue(all_on.decision_thinking)
+        self.assertFalse(all_on.reflection_thinking)
+        self.assertFalse(all_on.adaptive_thinking)
 
         model = FakeModel([decision(["right"], 1), reflection()])
         recorder = Recorder(self.temp / "local_runs", PROMPTS, {})
@@ -1484,13 +1368,31 @@ class HarnessTest(unittest.TestCase):
             Memory(self.memory_file),
             recorder,
             PROMPTS,
-            local_args,
+            defaults,
         )
         self.assertEqual(agent.run(), "cleared")
+        self.assertFalse(model.bodies[0]["stream"])
+        self.assertEqual(model.bodies[0]["response_format"]["type"], "json_schema")
         self.assertEqual(model.bodies[0]["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual(model.bodies[0]["max_tokens"], 768)
+        self.assertFalse(model.bodies[1]["stream"])
+        self.assertEqual(model.bodies[1]["response_format"]["type"], "json_schema")
         self.assertEqual(model.bodies[1]["chat_template_kwargs"], {"enable_thinking": True})
         self.assertEqual(model.bodies[1]["max_tokens"], 8192)
+
+        # --decision-thinking keeps thinking on for decisions and skips adaptive escalation.
+        dt_model = FakeModel([decision(["right"], 1), reflection()])
+        dt_agent = self.make_agent(
+            dt_model,
+            FakeEnvironment(["cleared"]),
+            decision_thinking=True,
+            reflection_thinking=False,
+        )
+        self.assertEqual(dt_agent.run(), "cleared")
+        self.assertEqual(dt_model.bodies[0]["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual(dt_model.bodies[0]["max_tokens"], 3072)
+        self.assertEqual(dt_model.bodies[1]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertIsNone(dt_agent._adaptive_thinking_reason(Observation()))
 
     def test_visual_stall_ignores_short_taps_and_normal_sprite_motion(self):
         class MotionThenStallEnv(FakeEnvironment):
@@ -1546,8 +1448,6 @@ class HarnessTest(unittest.TestCase):
             model,
             MotionThenStallEnv(frames, outcomes),
             reflect_every=20,
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-            reflection_extra_body={"chat_template_kwargs": {"enable_thinking": True}},
             adaptive_thinking=True,
         )
         self.assertEqual(agent.run(), "cleared")

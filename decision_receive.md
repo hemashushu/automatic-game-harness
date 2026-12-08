@@ -26,7 +26,7 @@ Expected single-line compact JSON object:
 {"buttons":["<name>"],"frames":<integer>}
 ```
 
-Validated strictly by `require_keys(result, ["buttons", "frames"])` and `Action.parse(result, self.env.buttons)` across **all** `--response-format` modes (`json_schema`, `json_object`, and `none`):
+Validated strictly by `require_keys(result, ["buttons", "frames"])` and `Action.parse(result, self.env.buttons)`:
 
 | Field | Type | Constraints & Semantics |
 | --- | --- | --- |
@@ -51,9 +51,8 @@ Validated strictly by `require_keys(result, ["buttons", "frames"])` and `Action.
 1. **Rejected Actions Are Never Executed**:
    - Any parse or validation failure (`ValueError`) injects `data["format_error"]` and retries up to `--format-retries` (default `2`) without stepping the emulator.
 2. **Adaptive Thinking Fallback on Retry**:
-   - If the failed/truncated attempt `0` was using adaptive thinking (`adaptive_reason is not None`), retries immediately fall back to fast `base_extra_body` and `effective_decision_max_tokens` (`thinking=off`) **without** raising `_decision_token_floor`.
-3. **Normal Decision Reasoning & Truncation Escalation**:
-   - If reasoning output (`reply.reasoning_content`) is observed on a non-adaptive decision where thinking is not `"off"`, `_decision_token_floor` rises to `3072` for subsequent decisions.
+   - If the failed/truncated attempt `0` was using adaptive thinking (`adaptive_reason is not None`), retries immediately fall back to `chat_template_kwargs: {"enable_thinking": false}` (or `--decision-thinking` setting) and `effective_decision_max_tokens` **without** raising `_decision_token_floor`.
+3. **Truncation Escalation**:
    - If a non-adaptive decision fails with `finish_reason == "length"`, the error reports `"response truncated at max_tokens=<N> (finish_reason=length); keep reasoning brief and return ONLY the JSON object"`, escalates the retry budget to `min(max(sent_max_tokens * 2, 3072), 8192)`, and raises `_decision_token_floor` to `3072`.
 4. **Exhausted Retries**:
    - Unlike reflection (which skips gracefully), if all `format_retries + 1` attempts fail during a decision call, `Agent.consult` raises `RuntimeError` and aborts the run.

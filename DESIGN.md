@@ -20,13 +20,13 @@ To keep the test fair, the harness acts strictly as the eyes, hands, and noteboo
 2. Keeping the same button listed across consecutive actions holds that button down continuously without releasing it.
 3. The harness runs the emulator one frame at a time for that duration (stopping early if the attempt ends), records the actual frames executed along with visual pixel/histogram deltas, and pauses again for the next decision.
 4. Fields in each request are ordered from least to most frequently changing to maximize KV prefix cache reuse across turns.
-5. **Tolerant parsing and fallback**: Model responses go through tolerant JSON object extraction (stripping `<think>...</think>` blocks if present) and length/count clipping so minor formatting noise or verbosity does not crash long runs. Invalid JSON or illegal button combinations trigger error feedback up to `--format-retries` times; if a response hits `finish_reason="length"` truncation or a default-thinking model emits separate `reasoning_content`, the harness automatically raises the `max_tokens` budget (up to `3072` baseline / `8192` retry for decisions, or `16384` retry for reflections) so reasoning does not exhaust the budget before the JSON output. If decision retries run out or the API fails, the run stops; if reflection retries run out, that reflection is skipped (`reflection_skipped`) and gameplay continues.
-6. **Adaptive slow-thinking (`--adaptive-thinking`)**: Fast `decision` turns normally run tool-free with `--extra-body` (`768` default `max_tokens`, configurable via `--decision-max-tokens`). When `--reflection-extra-body` is configured and `--adaptive-thinking` is enabled (the default for both local and remote configurations; pass `--no-adaptive-thinking` to disable), the harness temporarily escalates a single decision (capped at `3072` `max_tokens`, cooldown 3 decisions) upon high-risk or unexpected conditions:
+5. **Tolerant parsing and fallback**: Model responses go through tolerant JSON object extraction (stripping `<think>...</think>` blocks if present) and length/count clipping so minor formatting noise or verbosity does not crash long runs. Invalid JSON or illegal button combinations trigger error feedback up to `--format-retries` times; if a non-adaptive response hits `finish_reason="length"` truncation, the harness automatically raises the `max_tokens` budget (up to `3072` baseline / `8192` retry for decisions, or `16384` retry for reflections) so reasoning does not exhaust the budget before the JSON output. If decision retries run out or `llama-server` fails, the run stops; if reflection retries run out, that reflection is skipped (`reflection_skipped`) and gameplay continues.
+6. **Adaptive slow-thinking (`--adaptive-thinking`)**: Fast `decision` turns normally run tool-free with thinking disabled (`768` default `max_tokens`, configurable via `--decision-max-tokens`; pass `--decision-thinking` to keep thinking enabled for every decision). When `--adaptive-thinking` is enabled (the default; pass `--no-adaptive-thinking` to disable) and `--decision-thinking` is off, the harness temporarily enables `chat_template_kwargs.enable_thinking = true` for a single decision (capped at `3072` `max_tokens`, cooldown 3 decisions) upon high-risk or unexpected conditions:
    - `post_surprise`: the decision immediately following a `surprise_reflection`
    - `visual_stall`: consecutive actions with held buttons and negligible screen change (`pixel_delta < 0.001` across `>= 2` decisions and `>= 8` frames)
    - `recurring_failure_zone`: approaching a frame count where the agent previously failed repeatedly
    - `sustained_action_hold`: holding a non-directional button continuously for `>= 48` frames
-   If an escalated decision fails formatting, retry automatically falls back to base `--extra-body`.
+   If an escalated decision fails formatting, retry automatically falls back to `enable_thinking = false` and base decision `max_tokens`.
 
 ## Reflection and memory
 
@@ -59,7 +59,7 @@ Inspired by mental-state-driven memory principles (MindMem, arXiv:2611.16223):
 
 ### Dual-speed tool architecture
 
-When `--base-url` targets a local or LAN endpoint (such as `llama-server`) and neither `--extra-body` nor `--reflection-extra-body` is passed, `cli.py` automatically sets `chat_template_kwargs.enable_thinking` to `false` for decisions and `true` for reflections (and `--adaptive-thinking` remains enabled by default; pass `--no-adaptive-thinking` to disable):
+Targeted specifically at local `llama-server` (e.g., via Unsloth Studio), `cli.py` toggles `chat_template_kwargs.enable_thinking` to `false` for decisions and `true` for reflections by default (`--decision-thinking` / `--no-reflection-thinking` override each mode, and `--adaptive-thinking` remains enabled by default):
 
 - **Slow loop (`reflection`, thinking enabled, default `max_tokens=8192`)**: Runs up to `3` tool rounds (`MAX_TOOL_CALLS_PER_ROUND = 6`) against `MemoryStore` using six tools—`memory_search`, `memory_get`, `memory_upsert`, `memory_delete`, `goal_update`, and `pin_context`—receiving `slow_context()` (`counts`, `unresolved_count`, `scene_matches`, `recent_index`, `active_context`, `goals`, `working`).
 - **Fast loop (`decision`, thinking disabled by default)**: Remains completely tool-free and KV-cache-friendly, receiving read-only `fast_context()` (`goals`, up to `5` curated entries in `active_context`, and `working`) alongside up to `3` location-recalled entries in `scene_recall`.
@@ -91,6 +91,6 @@ To compare runs fairly (for example, fresh memory vs. carried-over memory), keep
 | [`cli.py`](cli.py) | CLI arguments, prompt loading, startup, and cleanup |
 | [`game_harness/environment.py`](game_harness/environment.py), [`game_harness/action.py`](game_harness/action.py) | NES emulator wrapper, live window display, and button validation (`1–24` hold frames) |
 | [`game_harness/agent.py`](game_harness/agent.py), [`game_harness/observation.py`](game_harness/observation.py) | Dual-speed loop, adaptive thinking, prompt assembly, visual deltas, keyframe caching, and action history |
-| [`game_harness/model.py`](game_harness/model.py) | OpenAI-compatible HTTP client |
+| [`game_harness/model.py`](game_harness/model.py) | Local `llama-server` HTTP client |
 | [`game_harness/memory.py`](game_harness/memory.py), [`game_harness/reflection.py`](game_harness/reflection.py) | `MemoryStore` (`JsonMemoryStore`), BM25 search, slow-loop memory tools, and event-driven reflection triggers |
 | [`game_harness/recorder.py`](game_harness/recorder.py), [`game_harness/evaluation.py`](game_harness/evaluation.py) | Audit logging, recurring failure-zone tracking, and run summary metrics |

@@ -62,49 +62,11 @@ def require_keys(data, keys):
         raise ValueError(f"expected exactly these fields: {', '.join(keys)}")
 
 
-_OFF_EFFORT_VALUES = frozenset({"", "none", "off", "disabled"})
-
-
-def detect_thinking_state(extra_body):
-    """Infer whether thinking/reasoning is enabled, disabled, or left to server default."""
-    if not isinstance(extra_body, dict) or not extra_body:
-        return "default"
-    thinking = extra_body.get("thinking")
-    if isinstance(thinking, dict):
-        kind = str(thinking.get("type", "")).strip().lower()
-        if kind == "enabled":
-            return "on"
-        if kind == "disabled":
-            return "off"
-        if isinstance(thinking.get("enabled"), bool):
-            return "on" if thinking["enabled"] else "off"
-    elif isinstance(thinking, bool):
-        return "on" if thinking else "off"
-    enable_thinking = extra_body.get("enable_thinking")
-    if isinstance(enable_thinking, bool):
-        return "on" if enable_thinking else "off"
-    kwargs = extra_body.get("chat_template_kwargs")
-    if isinstance(kwargs, dict) and isinstance(kwargs.get("enable_thinking"), bool):
-        return "on" if kwargs["enable_thinking"] else "off"
-    effort = extra_body.get("reasoning_effort")
-    if isinstance(effort, str):
-        return "off" if effort.strip().lower() in _OFF_EFFORT_VALUES else "on"
-    reasoning = extra_body.get("reasoning")
-    if isinstance(reasoning, dict):
-        if isinstance(reasoning.get("enabled"), bool):
-            return "on" if reasoning["enabled"] else "off"
-        if isinstance(reasoning.get("effort"), str):
-            return "off" if reasoning["effort"].strip().lower() in _OFF_EFFORT_VALUES else "on"
-    return "default"
-
-
-def format_thinking_status(extra_body, adaptive_reason=None):
+def format_thinking_status(thinking_enabled, adaptive_reason=None):
     """Format a compact status label describing active thinking mode and adaptive trigger."""
-    state = detect_thinking_state(extra_body)
+    state = "on" if thinking_enabled else "off"
     if adaptive_reason:
-        if state in ("on", "off"):
-            return f"thinking={state} (adaptive:{adaptive_reason})"
-        return f"thinking=adaptive({adaptive_reason})"
+        return f"thinking={state} (adaptive:{adaptive_reason})"
     return f"thinking={state}"
 
 
@@ -147,7 +109,7 @@ class Agent:
     def _adaptive_thinking_reason(self, observation):
         if not getattr(self.args, "adaptive_thinking", True):
             return None
-        if not getattr(self.args, "reflection_extra_body", None):
+        if getattr(self.args, "decision_thinking", False):
             return None
         if self._post_surprise_decision:
             return "post_surprise"
@@ -217,37 +179,27 @@ class Agent:
                 print(f"  [recall] scene matched: {summary}", flush=True)
             self._last_recalled_ids = recalled_ids
         data["image_frames"] = [record["frame"] for record in frame_records]
-        response_format_mode = getattr(self.args, "response_format", "json_schema")
-        if response_format_mode == "json_schema":
-            response_format = {
-                "type": "json_schema",
-                "json_schema": {"name": schema_name, "schema": self.schemas[schema_name], "strict": True},
-            }
-        elif response_format_mode == "json_object":
-            response_format = {"type": "json_object"}
-        else:
-            response_format = None
-        base_extra_body = dict(getattr(self.args, "extra_body", None) or {})
-        reflection_extra_body = dict(getattr(self.args, "reflection_extra_body", None) or {})
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {"name": schema_name, "schema": self.schemas[schema_name], "strict": True},
+        }
+        decision_thinking = bool(getattr(self.args, "decision_thinking", False))
+        reflection_thinking = bool(getattr(self.args, "reflection_thinking", True))
         base_decision_max_tokens = getattr(self.args, "decision_max_tokens", DEFAULT_DECISION_MAX_TOKENS)
-        decision_floor = self._decision_token_floor
-        if detect_thinking_state(base_extra_body) == "on":
-            decision_floor = max(decision_floor, DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS)
+        decision_floor = max(
+            self._decision_token_floor,
+            DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS if decision_thinking else 0,
+        )
         effective_decision_max_tokens = max(base_decision_max_tokens, decision_floor)
         adaptive_reason = None if reflection else self._adaptive_thinking_reason(observation)
         if reflection:
-            extra_body = dict(base_extra_body)
-            extra_body.update(reflection_extra_body)
+            default_thinking = reflection_thinking
             default_max_tokens = getattr(self.args, "reflection_max_tokens", DEFAULT_REFLECTION_MAX_TOKENS)
         elif adaptive_reason is not None:
-            extra_body = dict(base_extra_body)
-            extra_body.pop("max_tokens", None)
-            adaptive_override = dict(reflection_extra_body)
-            adaptive_override.pop("max_tokens", None)
-            extra_body.update(adaptive_override)
+            default_thinking = True
             default_max_tokens = max(effective_decision_max_tokens, DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS)
         else:
-            extra_body = dict(base_extra_body)
+            default_thinking = decision_thinking
             default_max_tokens = effective_decision_max_tokens
         system_prompt = self.prompts[schema_name]
         wait_callback = getattr(self.env, "pump_events", self.env.present) if self.env.visible else None
@@ -259,7 +211,7 @@ class Agent:
             details = [
                 f"frame={self.evaluation.current['frames']}",
                 f"outcome={outcome}",
-                format_thinking_status(extra_body),
+                format_thinking_status(default_thinking),
             ]
             if event == "surprise_reflection":
                 details.append(f"hist={observation.last_hist_delta:.2f}")
@@ -273,15 +225,15 @@ class Agent:
             escalated_max_tokens = None
             for attempt_idx in range(self.args.format_retries + 1):
                 if adaptive_reason is not None and attempt_idx > 0:
-                    active_extra_body = dict(base_extra_body)
+                    active_thinking = decision_thinking
                     active_max_tokens = effective_decision_max_tokens
                     active_adaptive_reason = None
                 else:
-                    active_extra_body = extra_body
+                    active_thinking = default_thinking
                     active_max_tokens = default_max_tokens
                     active_adaptive_reason = adaptive_reason
                 call_id = self.evaluation.calls + 1
-                thinking_label = format_thinking_status(active_extra_body, active_adaptive_reason)
+                thinking_label = format_thinking_status(active_thinking, active_adaptive_reason)
                 if attempt_idx > 0:
                     print(
                         f"  [retry {attempt_idx}/{self.args.format_retries}] {event} call={call_id} "
@@ -300,17 +252,15 @@ class Agent:
                     "stream": False,
                     "temperature": self.args.temperature,
                     "max_tokens": active_max_tokens,
+                    "response_format": response_format,
+                    "chat_template_kwargs": {"enable_thinking": active_thinking},
                 }
-                if response_format is not None:
-                    body["response_format"] = response_format
-                if active_extra_body:
-                    body.update(active_extra_body)
                 if escalated_max_tokens is not None:
                     body["max_tokens"] = max(body["max_tokens"], escalated_max_tokens)
                 self.recorder.event(
                     "model_request", call_id=call_id, prompt_sha256=self.recorder.prompt_hashes[schema_name],
                     endpoint=self.model.url, model=self.model.name, user_data=data, user_text=user_text,
-                    images=frame_records, response_format=response_format, extra_body=active_extra_body,
+                    images=frame_records, response_format=response_format, thinking=active_thinking,
                     adaptive_reason=active_adaptive_reason, temperature=body["temperature"],
                     max_tokens=body["max_tokens"],
                 )
@@ -332,35 +282,10 @@ class Agent:
                                         error=reply.error, raw_http=reply.raw_http)
                     raise RuntimeError(reply.error)
 
-                if (
-                    not reflection
-                    and active_adaptive_reason is None
-                    and reply.reasoning_content
-                    and detect_thinking_state(active_extra_body) != "off"
-                    and self._decision_token_floor < DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS
-                ):
-                    self._decision_token_floor = DEFAULT_ADAPTIVE_DECISION_MAX_TOKENS
-                    print(
-                        f"  [decision] reasoning output detected; raising decision max_tokens to {self._decision_token_floor}",
-                        flush=True,
-                    )
-
                 try:
                     result = parse_json_object(reply.content)
                     if reflection:
-                        expected_keys = self.schemas["reflection"]["required"]
-                        if response_format_mode == "json_schema":
-                            require_keys(result, expected_keys)
-                        else:
-                            if not set(result).issubset(expected_keys):
-                                raise ValueError(f"expected only these fields: {', '.join(expected_keys)}")
-                            if "reflection" not in result and "tool_calls" not in result:
-                                raise ValueError("expected reflection or tool_calls")
-                            result = {
-                                "reflection": result.get("reflection"),
-                                "working": result.get("working"),
-                                "tool_calls": result.get("tool_calls", []),
-                            }
+                        require_keys(result, self.schemas["reflection"]["required"])
                         working = working_value(result["working"])
                         validated_calls = self.memory.validate_tool_calls(result["tool_calls"])
                         text = result["reflection"]
@@ -469,7 +394,7 @@ class Agent:
                     observation.clear_keyframes()
                     self.recorder.event("reflection_skipped", phase=event, outcome=outcome, error=last_error)
                     self._last_consult_meta = {
-                        "thinking": format_thinking_status(extra_body),
+                        "thinking": format_thinking_status(default_thinking),
                         "latency_ms": total_latency_ms,
                         "rounds": round_idx + 1,
                         "tools": all_tools,

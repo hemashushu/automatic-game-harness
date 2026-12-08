@@ -1,11 +1,9 @@
 import argparse
 from contextlib import closing
-import ipaddress
 import json
 import math
 import os
 from pathlib import Path
-from urllib.parse import urlparse
 
 import gymnasium as gym
 import requests
@@ -14,7 +12,6 @@ from game_harness.agent import (
     Agent,
     DEFAULT_DECISION_MAX_TOKENS,
     DEFAULT_REFLECTION_MAX_TOKENS,
-    detect_thinking_state,
 )
 from game_harness.environment import MarioEnvironment
 from game_harness.memory import Memory
@@ -69,40 +66,8 @@ def image_size(value):
     return width, height
 
 
-RESERVED_BODY_KEYS = frozenset({"model", "messages", "stream", "response_format"})
-
-
-def json_object_arg(value):
-    try:
-        parsed = json.loads(value)
-    except json.JSONDecodeError:
-        raise argparse.ArgumentTypeError("must be a JSON object") from None
-    if not isinstance(parsed, dict):
-        raise argparse.ArgumentTypeError("must be a JSON object")
-    disallowed = sorted(RESERVED_BODY_KEYS.intersection(parsed))
-    if disallowed:
-        raise argparse.ArgumentTypeError(
-            f"cannot override reserved field(s): {', '.join(disallowed)}"
-        )
-    return parsed
-
-
-def is_local_base_url(base_url):
-    """Return True when base_url targets a local or LAN host (e.g. llama-server)."""
-    host = (urlparse(base_url).hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return False
-    if host == "localhost" or host.endswith((".localhost", ".local")):
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified
-
-
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Run a visual, model-only game learning experiment.")
+    parser = argparse.ArgumentParser(description="Run a visual, model-only game learning experiment on local llama-server.")
     parser.add_argument("--env", default="SuperMarioBros-1-1-v0", help="Gymnasium environment ID")
     parser.add_argument("--display", choices=("human", "none"), default="human")
     parser.add_argument("--window-scale", type=positive_int, default=4)
@@ -123,23 +88,17 @@ def parse_args(argv=None):
     parser.add_argument("--model", default=os.getenv("LLM_MODEL") or "mario-vlm")
     parser.add_argument("--timeout", type=positive_seconds, default=120)
     parser.add_argument("--temperature", type=temperature, default=0.5)
-    parser.add_argument("--response-format", choices=("json_schema", "json_object", "none"), default="json_schema",
-                        help="Chat Completions response_format mode (default: json_schema)")
-    parser.add_argument("--extra-body", type=json_object_arg, default=None,
-                        help="extra JSON object merged into every request body (local endpoints default to disabling thinking)")
-    parser.add_argument("--reflection-extra-body", type=json_object_arg, default=None,
-                        help="extra JSON object merged into reflection requests, overriding --extra-body keys (local endpoints default to enabling thinking)")
+    parser.add_argument("--decision-thinking", action=argparse.BooleanOptionalAction, default=False,
+                        help="enable llama-server thinking on gameplay decisions (default: disabled)")
+    parser.add_argument("--reflection-thinking", action=argparse.BooleanOptionalAction, default=True,
+                        help="enable llama-server thinking during reflection (default: enabled)")
     parser.add_argument("--decision-max-tokens", type=positive_int, default=DEFAULT_DECISION_MAX_TOKENS,
-                        help=f"max_tokens for decision requests (default: {DEFAULT_DECISION_MAX_TOKENS}; auto-raised on reasoning/truncation)")
+                        help=f"max_tokens for decision requests (default: {DEFAULT_DECISION_MAX_TOKENS}; auto-raised on truncation)")
     parser.add_argument("--reflection-max-tokens", type=positive_int, default=DEFAULT_REFLECTION_MAX_TOKENS,
                         help=f"max_tokens for reflection requests (default: {DEFAULT_REFLECTION_MAX_TOKENS})")
     parser.add_argument("--adaptive-thinking", action=argparse.BooleanOptionalAction, default=True,
-                        help="temporarily apply --reflection-extra-body on stalled/high-risk decisions (default: enabled)")
-    args = parser.parse_args(argv)
-    if args.extra_body is None and args.reflection_extra_body is None and is_local_base_url(args.base_url):
-        args.extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
-        args.reflection_extra_body = {"chat_template_kwargs": {"enable_thinking": True}}
-    return args
+                        help="temporarily enable thinking on stalled/high-risk decisions (default: enabled)")
+    return parser.parse_args(argv)
 
 
 def main():
@@ -150,7 +109,7 @@ def main():
             "reflection": REFLECTION_PROMPT_PATH.read_bytes().decode("utf-8"),
         }
         with (
-            closing(ModelClient(args.base_url, args.model, args.timeout, os.getenv("LLM_API_KEY"))) as model,
+            closing(ModelClient(args.base_url, args.model, args.timeout)) as model,
             closing(MarioEnvironment(args.env, args.display == "human", args.window_scale, args.fps)) as env,
         ):
             memory_path = args.memory_file or Path("memory") / (args.env.replace("/", "_") + ".json")
@@ -165,14 +124,10 @@ def main():
             agent = Agent(env, model, memory, recorder, prompts, args)
             print(f"{args.env} | {model.name} | {model.url}", flush=True)
             print(f"Audit log: {recorder.path}", flush=True)
-            decision_thinking = detect_thinking_state(args.extra_body)
-            merged_reflection_extra = dict(args.extra_body or {})
-            merged_reflection_extra.update(args.reflection_extra_body or {})
-            reflection_thinking = detect_thinking_state(merged_reflection_extra)
-            adaptive_active = bool(args.adaptive_thinking and args.reflection_extra_body)
+            adaptive_active = bool(args.adaptive_thinking and not args.decision_thinking)
             print(
-                f"Modes: decision thinking={decision_thinking} | "
-                f"reflection thinking={reflection_thinking} | "
+                f"Modes: decision thinking={'on' if args.decision_thinking else 'off'} | "
+                f"reflection thinking={'on' if args.reflection_thinking else 'off'} | "
                 f"adaptive-thinking={'on' if adaptive_active else 'off'}",
                 flush=True,
             )
